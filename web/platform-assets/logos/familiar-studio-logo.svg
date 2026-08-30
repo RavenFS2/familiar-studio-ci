@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Familiar Studio">
+  <title>Familiar Studio</title>
+  <defs>
+    <linearGradient id="field" x1="128" y1="28" x2="128" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5B2C9F"/>
+      <stop offset="0.42" stop-color="#2A1454"/>
+      <stop offset="1" stop-color="#0A0A0C"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="64" y1="36" x2="196" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E6C86A"/>
+      <stop offset="1" stop-color="#C9A227"/>
+    </linearGradient>
+  </defs>
+  <!-- Heater shield -->
+  <path fill="url(#field)" stroke="url(#gold)" stroke-width="8" stroke-linejoin="round"
+        d="M128 24c36 10 68 14 92 16v84c0 52-36 86-92 108C72 210 36 176 36 124V40c24-2 56-6 92-16z"/>
+  <!-- Inner gold fillet -->
+  <path fill="none" stroke="#C9A227" stroke-width="1.75" opacity="0.7"
+        d="M128 40c30 8 56 11 76 13v68c0 44-30 72-76 90-46-18-76-46-76-90V53c20-2 46-5 76-13z"/>
+  <!-- Raven displayed, facing dexter -->
+  <g fill="#C9A227">
+    <!-- Body -->
+    <path d="M132 86c18 8 28 26 26 46-2 18-14 32-30 38-18 6-34-2-42-18-8-16-2-36 14-46 8-6 20-8 32-20z"/>
+    <!-- Head + beak -->
+    <path d="M150 90c8-2 16 2 22 10 2 2 1 5-1 6l-12 4c-2-6-6-10-12-12-2-6-1-8 3-8z"/>
+    <path d="M172 98c8 2 16 4 20 3 3-1 4 2 2 4-6 6-16 8-24 8l-6-6c4-2 6-6 8-9z"/>
+    <!-- Eye -->
+    <circle cx="158" cy="98" r="3.2" fill="#0A0A0C"/>
+    <!-- Wings -->
+    <path d="M118 112c-18-8-40-6-58 8-10 8-16 20-14 26 2 4 8 4 12 0 8-8 18-10 28-8-8 8-14 18-16 30-1 8 6 10 10 6 10-12 18-22 28-28 6-4 10-10 10-26z"/>
+    <path d="M148 118c16-4 34 0 50 14 10 8 16 20 14 28-2 4-8 3-12-1-8-8-18-12-28-10 6 10 10 22 8 34-1 8-8 9-12 4-8-14-16-24-26-30-8-4-12-14-6-39z"/>
+    <!-- Tail -->
+    <path d="M108 168c-4 10-8 22-6 32 1 6 8 6 10 1 4-10 8-20 12-28-6-2-12-4-16-5z"/>
+    <!-- Legs -->
+    <path d="M122 176c-2 10 0 18-4 26 6-2 10-8 12-16 2 8 8 14 14 18-6-10-8-18-8-28h-14z"/>
+  </g>
+  <!-- Small gold coronet above the raven -->
+  <path fill="#E6C86A" d="M110 72l6 10h24l6-10-9 4-9-8-9 8z"/>
+</svg>

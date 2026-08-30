@@ -1,0 +1,251 @@
+# Remote test runner for the public CI mirror.
+#
+# This file is NOT active in this repository. `deploy/mirror-ci/mirror_sync.py`
+# installs it as the mirror's ONLY `.github/workflows/` entry, so the mirror
+# never inherits the ~80 upstream workflows (release publishing, image pushes,
+# Discord rotations, ...) that need credentials this mirror deliberately has
+# none of.
+#
+# Why a public mirror at all: private repositories get 2 000 free Linux
+# minutes a month and this test matrix would eat that in a handful of runs.
+# Public repositories have no Actions minute cap, so the whole suite can run
+# as often as needed at zero cost. Everything pushed here is therefore public
+# and permanent — mirror_sync.py refuses to publish a tree that trips its
+# secret scan, but that gate is a backstop, not a licence to push anything.
+name: FS remote tests
+
+on:
+  # Any branch the sync script publishes. The mirror only ever receives
+  # deliberate pushes from mirror_sync.py, so "every branch" is exactly the
+  # set of trees someone asked to be tested.
+  push:
+    branches: ['**']
+  workflow_dispatch:
+    inputs:
+      paths:
+        description: >-
+          Optional pytest path/arg string. When set, the full matrix is skipped
+          and one focused job runs exactly these args
+          (e.g. "tests/cloud_execution tests/server/routes/test_cloud_workflows.py").
+        required: false
+        type: string
+      workers:
+        description: 'pytest -n value for the focused job.'
+        required: false
+        default: '8'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fs-remote-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # No web SPA build during `uv sync`; no job here serves the bundle.
+  OMNIGENT_SKIP_WEB_UI: 'true'
+
+jobs:
+  # One focused shard, driven by the dispatch input. This is the cheap path an
+  # agent uses to ask "did my change break these tests" without paying for the
+  # full matrix wall-clock.
+  focused:
+    name: Pytest (focused)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.paths != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          python-version-file: '.python-version'
+
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a  # v3
+        with:
+          enable-cache: true
+
+      - name: Install ripgrep + bubblewrap + tmux
+        # ripgrep: the Grep tool prefers it. bubblewrap: the linux_bwrap sandbox
+        # needs it. tmux: harness terminals. The apparmor sysctl is what lets
+        # bwrap open unprivileged user namespaces on Ubuntu 24.04; scope is the
+        # ephemeral runner.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep bubblewrap tmux
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Install dependencies
+        run: uv sync --locked --extra all --group test
+
+      - name: Run pytest
+        shell: bash
+        env:
+          PYTHONFAULTHANDLER: '1'
+        run: |
+          mkdir -p artifacts
+          # inputs.paths is unquoted on purpose: it word-splits into pytest args.
+          # shellcheck disable=SC2086
+          uv run pytest ${{ inputs.paths }} \
+            -m "not databricks" \
+            -n ${{ inputs.workers }} \
+            --dist=loadfile \
+            --timeout=300 \
+            --junitxml=artifacts/pytest-focused.xml \
+            -v --tb=long --showlocals --log-level=INFO -r a \
+            || { rc=$?; [ "$rc" -eq 5 ] && echo "::notice::No tests collected; treating as a pass." || exit "$rc"; }
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: pytest-focused-${{ github.run_id }}
+          path: artifacts/
+          retention-days: 14
+
+  # The full suite, sharded the same way upstream shards it. The group/paths
+  # split is copied from the upstream `ci.yml` matrix on purpose: it is already
+  # balanced against real per-directory runtimes, so re-deriving it here would
+  # only make the slowest shard slower.
+  suite:
+    name: Pytest (${{ matrix.group }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.paths == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: runtime-harnesses
+            paths: tests/runtime/harnesses
+            dist: worksteal
+          - group: runtime-policies
+            paths: tests/runtime/policies
+          - group: runtime-core
+            paths: >-
+              tests/runtime
+              --ignore=tests/runtime/harnesses
+              --ignore=tests/runtime/policies
+          - group: inner-rest
+            paths: tests/inner
+          - group: tools
+            paths: tests/tools tests/test_errors.py
+          - group: repl-sdk
+            paths: tests/frontends tests/repl tests/terminals
+          - group: server-integration
+            paths: tests/server/integration
+          - group: server-rest
+            paths: tests/server --ignore=tests/server/integration tests/onboarding
+            workers: '4'
+          - group: spec-llms
+            paths: tests/spec tests/llms
+          - group: integration-mock
+            paths: tests/integration
+            workers: '0'
+          - group: runner-app
+            paths: tests/runner
+            dist: worksteal
+          - group: stores
+            paths: tests/stores
+            dist: worksteal
+          - group: cloud
+            paths: >-
+              tests/cloud_execution
+              tests/server/routes/test_cloud_workflows.py
+              tests/db/test_migration_cloud_workflows.py
+          # Catch-all so a new top-level tests/<dir>/ is covered without
+          # editing this matrix. e2e_live and e2e_ui are excluded deliberately:
+          # they need live provider credentials and a browser, neither of which
+          # a credential-free public mirror has.
+          - group: misc
+            paths: >-
+              tests
+              --ignore=tests/e2e
+              --ignore=tests/e2e_live
+              --ignore=tests/e2e_ui
+              --ignore=tests/integration
+              --ignore=tests/runtime
+              --ignore=tests/inner
+              --ignore=tests/tools
+              --ignore=tests/test_errors.py
+              --ignore=tests/frontends
+              --ignore=tests/repl
+              --ignore=tests/terminals
+              --ignore=tests/server
+              --ignore=tests/onboarding
+              --ignore=tests/spec
+              --ignore=tests/llms
+              --ignore=tests/codex_parity
+              --ignore=tests/runner
+              --ignore=tests/stores
+              --ignore=tests/cloud_execution
+            dist: worksteal
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          python-version-file: '.python-version'
+
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a  # v3
+        with:
+          enable-cache: true
+
+      - name: Install ripgrep + bubblewrap + tmux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep bubblewrap tmux
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Cache virtualenv
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}
+
+      - name: Install dependencies
+        run: uv sync --locked --extra all --group test
+
+      - name: Verify this shard's paths exist
+        shell: bash
+        # A renamed or deleted path makes pytest collect nothing, and the
+        # exit-5 rescue below would then report the shard green while it tested
+        # none of what it names. That already happened once: run #2 published a
+        # tree without the cloud workflow tests and the `cloud` shard passed in
+        # nine seconds having run zero of them. Fail loudly here instead.
+        run: |
+          missing=()
+          for token in ${{ matrix.paths }}; do
+            case "$token" in --*) continue ;; esac
+            [ -e "$token" ] || missing+=("$token")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::shard ${{ matrix.group }} names paths that do not exist: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Run pytest
+        shell: bash
+        env:
+          PYTHONFAULTHANDLER: '1'
+          PYTEST_PROGRESS_LOG_DIR: artifacts/progress
+        run: |
+          mkdir -p artifacts artifacts/progress
+          # matrix.paths is unquoted on purpose: it word-splits into pytest args.
+          # shellcheck disable=SC2086
+          uv run pytest ${{ matrix.paths }} \
+            -m "not databricks" \
+            -n ${{ matrix.workers || '8' }} \
+            --dist=${{ matrix.dist || 'loadfile' }} \
+            --timeout=300 \
+            --junitxml=artifacts/pytest-${{ matrix.group }}.xml \
+            -v --tb=long --showlocals --log-level=INFO -r a \
+            || { rc=$?; [ "$rc" -eq 5 ] && echo "::notice::No tests collected in this shard; treating as a pass." || exit "$rc"; }
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: pytest-${{ matrix.group }}-${{ github.run_id }}
+          path: artifacts/
+          retention-days: 14
