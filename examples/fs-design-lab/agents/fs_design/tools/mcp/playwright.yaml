@@ -1,0 +1,20 @@
+# Playwright MCP — visual verification for agent-built UI.
+# Auto-discovered by omnigent (omnigent/spec/parser.py:_discover_mcp_servers).
+#
+# Shared loopback server, not a vendored tree. Both Windows and Ubuntu-WSL
+# sessions reach 127.0.0.1 under mirrored WSL networking. Do not point this
+# at a public URL.
+#
+# Start (Windows, browsers on D:):
+#   $env:PLAYWRIGHT_BROWSERS_PATH='D:\playwright-browsers'
+#   npx -y @playwright/mcp@0.0.80 --headless --isolated --host 127.0.0.1 --port 18931 --allowed-hosts "*"
+#
+# FS HTTP client uses legacy SSE (omnigent/tools/mcp.py). Playwright serves
+# that at /sse when --port is set.
+name: playwright
+description: >-
+  Headless Playwright MCP for snapshot, click, and screenshot of local UI.
+  Design agents load frontend-design first, then verify the result here.
+transport: http
+url: http://127.0.0.1:18931/sse
+timeout: 60

@@ -1,0 +1,10 @@
+# Hot-file line ceilings. lint_no_hot_file_growth.py fails when a file
+# grows past its number or shrinks below it without this file following.
+# Lower a number by shrinking the file; raise one only in a reviewed change
+# that says why the growth could not live in a new module.
+omnigent/cli.py 12558
+omnigent/runner/app.py 12991
+omnigent/runner/native/orchestration.py 8700
+omnigent/runner/tool_dispatch.py 10029
+omnigent/server/routes/_sessions/helpers.py 10529
+omnigent/server/routes/_sessions/orchestration.py 9786
