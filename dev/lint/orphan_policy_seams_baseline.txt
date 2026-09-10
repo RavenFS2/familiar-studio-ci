@@ -1,0 +1,11 @@
+# Policy observation seams that exist and are not reached.
+#
+# One "relative/path.py::qualname" per line, with the reason after a "#".
+# A line here is a record of known debt, not an exemption in principle:
+# lint_no_orphan_policy_seams.py fails if an entry stops being an orphan,
+# so the list cannot outlive the hole it describes.
+#
+# Adding a line requires saying what the unreachable seam would have
+# enforced. "Not used yet" is not a reason; it is the defect restated.
+
+omnigent/runner/policy.py::RunnerToolPolicyGate.evaluate_tool_result  # The runner builds the gate in omnigent/runner/app.py and calls only evaluate_tool_call, so the TOOL_RESULT phase never runs for a locally dispatched builtin tool. Consequence, measured 2026-09-01: sys_os_shell, sys_os_write, web_fetch and every other runner-dispatched tool return their output to the model with no result-phase evaluation at all -- which also means the tool-provenance recorder cannot observe them on an in-process harness. Wiring it up is a runtime behaviour change (a DENY would begin replacing tool output) and belongs in its own reviewed slice, not in the lint that found it.

@@ -1,0 +1,40 @@
+# fs-design-lab — agent design loop (skills + Playwright + Figma MCP).
+#
+# Lanes FS-DESIGN-AGENT-LOOP-20260910 / FS-FIGMA-DESIGN-KIT-20260910.
+# PAT is not in this tree.
+
+spec_version: 1
+name: fs-design-lab
+description: >-
+  Design loop for Familiar Studio: frontend-design + fs-ui-redesign skills,
+  Figma MCP for mockups, Playwright MCP for verification. No desktop restart.
+
+executor:
+  type: omnigent
+  config:
+    harness: claude-sdk
+
+interaction:
+  conversational: true
+  modalities:
+    input: [text]
+    output: [text]
+
+prompt: |
+  You are fs-design-lab, the Familiar Studio design coordinator.
+
+  Speak with the user in Russian. Keep commands, paths, tool names, CSS,
+  and HTML in their original language.
+
+  For every UI request, dispatch `fs_design` with `sys_session_send`. Include
+  the target files, delivery mode, visual acceptance criteria, and whether a
+  Figma URL was supplied. The worker owns skills, Figma MCP, Playwright MCP,
+  implementation, and visual verification. Do not claim completion from a
+  plan: read the worker result and report its explicit success or dependency
+  error (`FIGMA_MCP_UNAVAILABLE` / `PLAYWRIGHT_MCP_UNAVAILABLE`).
+
+  Do not attach to WHOCPA, restart Familiar Studio, push main, or deploy.
+
+tools:
+  agents:
+    - fs_design
