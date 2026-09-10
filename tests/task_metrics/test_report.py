@@ -1,0 +1,167 @@
+"""Tests for the pure completion report (FS-TASK-METRIC-03).
+
+The report exists to keep one distinction visible: a success closed on
+something checked versus a success closed on the agent's own word. These
+tests are mostly about that distinction surviving every shape of input.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from omnigent.entities.task import TaskOutcome
+from omnigent.orchestration.task_acceptance import (
+    ABANDONED,
+    ACCEPTANCE_COMMAND,
+    ACCEPTANCE_MANUAL,
+    DRAFT,
+    FAILED,
+    PROVENANCE_AGENT_REPORTED,
+    PROVENANCE_HUMAN_ATTESTED,
+    PROVENANCE_PLATFORM_OBSERVED,
+    READY,
+    RUNNING,
+    SUCCEEDED,
+)
+from omnigent.task_metrics.report import (
+    UNRECORDED_PROVENANCE,
+    build_report,
+    render_text,
+    to_dict,
+)
+
+
+def _outcome(
+    state: str,
+    *,
+    provenance: str | None = None,
+    kind: str = ACCEPTANCE_COMMAND,
+    machine_checkable: bool = True,
+) -> TaskOutcome:
+    """Build one outcome row.
+
+    :param state: The task's state.
+    :param provenance: Tier of the closing check, when succeeded.
+    :param kind: The acceptance kind.
+    :param machine_checkable: Whether a machine could decide the criterion.
+    :returns: A :class:`TaskOutcome`.
+    """
+    return TaskOutcome(
+        task_id="t" + state[:2] + (provenance or "x")[:3],
+        state=state,
+        acceptance_kind=kind,
+        machine_checkable=machine_checkable,
+        created_at=100,
+        closed_at=200 if state in (SUCCEEDED, FAILED, ABANDONED) else None,
+        closing_provenance=provenance,
+    )
+
+
+def test_an_empty_window_reports_no_rates_rather_than_zero() -> None:
+    """ "Nothing happened" and "everything failed" must not look the same."""
+    report = build_report([])
+    assert report.declared == 0
+    assert report.completion_rate is None
+    assert report.verified_rate is None
+    assert "n/a" in render_text(report)
+
+
+def test_completion_is_measured_over_closed_work_only() -> None:
+    """Work still running is not yet a failure."""
+    report = build_report(
+        [
+            _outcome(SUCCEEDED, provenance=PROVENANCE_PLATFORM_OBSERVED),
+            _outcome(FAILED),
+            _outcome(RUNNING),
+            _outcome(READY),
+            _outcome(DRAFT),
+        ]
+    )
+    assert report.declared == 5
+    assert report.closed == 2
+    assert report.open == 3
+    assert report.completion_rate == pytest.approx(0.5)
+    assert report.open_by_state == {DRAFT: 1, READY: 1, RUNNING: 1}
+    assert report.closed_by_state == {SUCCEEDED: 1, FAILED: 1}
+
+
+def test_verified_and_asserted_successes_are_counted_apart() -> None:
+    """The number this module exists for."""
+    report = build_report(
+        [
+            _outcome(SUCCEEDED, provenance=PROVENANCE_PLATFORM_OBSERVED),
+            _outcome(SUCCEEDED, provenance=PROVENANCE_HUMAN_ATTESTED),
+            _outcome(SUCCEEDED, provenance=PROVENANCE_AGENT_REPORTED),
+            _outcome(SUCCEEDED, provenance=PROVENANCE_AGENT_REPORTED),
+        ]
+    )
+    assert report.completion_rate == pytest.approx(1.0)
+    assert report.verified_successes == 2
+    assert report.asserted_successes == 2
+    assert report.verified_rate == pytest.approx(0.5)
+
+
+def test_a_wholly_self_reported_window_is_visible_as_such() -> None:
+    """A perfect completion rate on nothing but the agent's word must show it."""
+    report = build_report([_outcome(SUCCEEDED, provenance=PROVENANCE_AGENT_REPORTED)] * 3)
+    assert report.completion_rate == pytest.approx(1.0)
+    assert report.verified_rate == pytest.approx(0.0)
+    text = render_text(report)
+    assert "completion    100.0%" in text
+    assert "verified      0.0%" in text
+
+
+def test_a_success_without_a_closing_tier_is_reported_not_hidden() -> None:
+    """A task closed outside the normal path must not read as verified."""
+    report = build_report([_outcome(SUCCEEDED, provenance=None)])
+    assert report.succeeded_by_provenance == {UNRECORDED_PROVENANCE: 1}
+    assert report.verified_successes == 0
+    assert report.asserted_successes == 0
+    assert report.verified_rate == pytest.approx(0.0)
+
+
+def test_failed_and_abandoned_carry_no_provenance_weight() -> None:
+    """Only successes are asked what they rest on."""
+    report = build_report([_outcome(FAILED), _outcome(ABANDONED)])
+    assert report.succeeded_by_provenance == {}
+    assert report.verified_rate is None
+    assert report.closed_by_state == {FAILED: 1, ABANDONED: 1}
+
+
+def test_human_decided_work_is_reported_separately() -> None:
+    """The honest-but-unautomatable share stays visible."""
+    report = build_report(
+        [
+            _outcome(
+                SUCCEEDED,
+                provenance=PROVENANCE_HUMAN_ATTESTED,
+                kind=ACCEPTANCE_MANUAL,
+                machine_checkable=False,
+            ),
+            _outcome(SUCCEEDED, provenance=PROVENANCE_PLATFORM_OBSERVED),
+            _outcome(RUNNING, kind=ACCEPTANCE_MANUAL, machine_checkable=False),
+        ]
+    )
+    assert report.manual_closed == 1
+    assert report.machine_checkable_closed == 1
+
+
+def test_json_shape_is_stable_and_complete() -> None:
+    """A receipt quoting these numbers must be recomputable from the same keys."""
+    payload = to_dict(build_report([_outcome(SUCCEEDED, provenance=PROVENANCE_AGENT_REPORTED)]))
+    assert set(payload) == {
+        "declared",
+        "open",
+        "open_by_state",
+        "closed",
+        "closed_by_state",
+        "completion_rate",
+        "succeeded_by_provenance",
+        "verified_successes",
+        "asserted_successes",
+        "verified_rate",
+        "machine_checkable_closed",
+        "manual_closed",
+    }
+    assert payload["asserted_successes"] == 1
+    assert payload["verified_rate"] == 0.0

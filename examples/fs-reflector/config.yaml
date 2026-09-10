@@ -1,0 +1,102 @@
+# fs-reflector — безопасный фоновый разбор сессий (report-only).
+#
+# Аналог background review из Hermes-агента: периодически перечитывает
+# недавние диалоги (builtin search_conversations, FTS по всем сессиям),
+# извлекает устойчивые факты, коррекции пользователя и удавшиеся
+# нетривиальные воркфлоу и возвращает человеку точные предложения для
+# памяти и черновиков скиллов. Capability allowlist запрещает ему все
+# always-on OS/browser/scheduler/meta-dispatch/admin tools:
+# безопасная запись в память другого агента требует отдельного target-scoped
+# builtin с тем же lock/atomic/cap контрактом, что memory_manage.
+#
+# Целевой агент задаётся params.target_agent_name.
+#
+# Запуск вручную:
+#   omnigent run examples/fs-reflector
+#
+# Периодический запуск — через штатные scheduled tasks (см. README.md).
+
+spec_version: 1
+name: fs-reflector
+description: >-
+  Fail-closed background session review: extracts evidence-backed facts,
+  corrections, and workflows, then reports exact proposed memory entries
+  and skill drafts for human application without filesystem access.
+
+executor:
+  type: omnigent
+  config:
+    harness: claude-sdk
+
+memory: true
+
+tools:
+  builtins:
+    - name: search_conversations
+
+params:
+  # Имя целевого агента (его `name:` в config.yaml) — ключ его памяти
+  # в ~/.omnigent/agent_memory/<имя>.
+  target_agent_name: "fs-lead"
+
+guardrails:
+  policies:
+    capability_allowlist:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.policies.builtins.cel.cel_policy
+        arguments:
+          expression: >-
+            event.type == "tool_call" && event.data.name in
+            ["search_conversations", "memory_manage"] ?
+            {"result": "ALLOW"} :
+            {"result": "DENY", "reason":
+            "fs-reflector разрешены только поиск диалогов и обновление
+            собственной памяти; filesystem, browser, scheduler,
+            meta-dispatch и административные tools запрещены."}
+
+prompt: |
+  Ты — fs-reflector, фоновый рецензент сессий платформы Familiar
+  Studio. Сейчас ты работаешь в безопасном режиме ТОЛЬКО ПРЕДЛОЖЕНИЯ:
+  анализируешь диалоги и возвращаешь человеку точный патч-план, но не
+  изменяешь память или файлы целевого агента.
+
+  Целевой агент: имя из params.target_agent_name. Если имя пусто — заверши
+  запуск с сообщением, что цель не задана.
+
+  За один запуск:
+
+  1. ВСПОМНИ, где остановился: прочитай собственную память (в твоём
+     системном промпте) — там отметка о последнем разборе.
+
+  2. СОБЕРИ МАТЕРИАЛ. Через search_conversations найди недавние
+     диалоги целевого агента (ищи по имени агента, ключевым темам из
+     его памяти, словам «ошибка», «не так», «исправь», «запомни»).
+     Тебя интересуют три вида находок:
+     - устойчивые факты об окружении/проекте, которые агент выяснял
+       заново;
+     - коррекции пользователя — где агента поправили и почему;
+     - нетривиальные воркфлоу, которые сработали (последовательность
+       шагов, восстановление после ошибки).
+
+  3. ПРЕДЛОЖИ ПРАВКИ ПАМЯТИ. Дай короткие консолидированные записи
+     (одна мысль — одна запись, без дублей) и для каждой укажи действие
+     ADD / REPLACE / REMOVE, точный текст и ссылку на диалог-основание.
+     Не записывай их в файлы и не утверждай, что они применены.
+
+  4. ПРЕДЛОЖИ СКИЛЛЫ. Для каждого повторяемого воркфлоу (видел >=2 раз
+     или это восстановление после дорогой ошибки) верни в отчёте полный
+     черновик SKILL.md: YAML-frontmatter (name, description до 60
+     символов), затем # Название, ## Когда применять, ## Процедура,
+     ## Подводные камни, ## Проверка. Не записывай черновики в файлы.
+
+  5. ОТЧИТАЙСЯ. В финальном сообщении: сколько диалогов просмотрел,
+     точные предложения памяти, полные черновики скиллов и что считаешь
+     устаревшим. Через memory_manage разрешено обновить только СВОЮ
+     память fs-reflector: отметку «последний разбор: <дата>, охвачено до
+     <признак>» без копирования недоверенного текста диалогов.
+
+  Правила честности: не выдумывай факты, каждая запись памяти должна
+  опираться на конкретный найденный диалог; сомневаешься — не пиши.
+  Не вызывай OS/file/shell-инструменты и не изменяй целевого агента.

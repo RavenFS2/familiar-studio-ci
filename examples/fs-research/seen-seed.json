@@ -1,0 +1,248 @@
+{
+  "AgentOps-AI/agentops": {
+    "first_seen": "2026-08-31",
+    "stars": 5806,
+    "verdict": "WATCH",
+    "note": "agent session replay SDK; semi-dormant, last push 2026-06-25"
+  },
+  "BerriAI/litellm": {
+    "first_seen": "2026-08-31",
+    "stars": 57669,
+    "verdict": "TAKEN",
+    "note": "router cooldown contract -> omnigent/orchestration/provider_cooldown (S9)"
+  },
+  "BitMiracle-AI/Dormice": {
+    "first_seen": "2026-08-31",
+    "stars": 943,
+    "verdict": "WATCH",
+    "note": "self-hosted E2B-compatible sandbox; probe our e2b launcher against it"
+  },
+  "Brain0-ai/brain0": {
+    "first_seen": "2026-08-31",
+    "stars": 330,
+    "verdict": "TAKEN",
+    "note": "DLP read-audit idea -> transcript read tracking (S12); repo itself was 6 weeks stale"
+  },
+  "CopilotKit/OpenBot": {
+    "first_seen": "2026-08-31",
+    "stars": 3603,
+    "verdict": "WATCH",
+    "note": "scored 8; fail-closed policy semantics already implemented here (see S8 finding); policy dry-run still open"
+  },
+  "DaoyuanLi2816/RepoGuardBench": {
+    "first_seen": "2026-08-31",
+    "stars": 69,
+    "verdict": "TAKEN",
+    "note": "repo-borne injection taxonomy -> memory injection corpus (S3)"
+  },
+  "EverMind-AI/SkillCorpus": {
+    "first_seen": "2026-08-31",
+    "stars": 385,
+    "verdict": "WATCH",
+    "note": "SKILL.md curation into a retrieval index; useful once skills/_proposed fills up"
+  },
+  "GenseeAI/gensee-crate": {
+    "first_seen": "2026-08-31",
+    "stars": 123,
+    "verdict": "WATCH",
+    "note": "runs harnesses in disposable sandboxes and lists Omnigent explicitly; Windows-sandbox gap"
+  },
+  "HKUDS/CLI-Anything": {
+    "first_seen": "2026-08-31",
+    "stars": 48722,
+    "verdict": "TAKEN",
+    "note": "scored 7; do not vendor. Took: never trust exit 0 (S1), gate the registration (S2), CLI exit contract (S4/S14)"
+  },
+  "IBM/mcp-context-forge": {
+    "first_seen": "2026-08-31",
+    "stars": 4396,
+    "verdict": "WATCH",
+    "note": "MCP/A2A/REST gateway and registry; pairs with the tool-drift kernel (S10)"
+  },
+  "KryptosAI/mcp-observatory": {
+    "first_seen": "2026-08-31",
+    "stars": 146,
+    "verdict": "TAKEN",
+    "note": "schema-drift framing -> omnigent/orchestration/mcp_tool_drift (S10)"
+  },
+  "NVIDIA/SkillSpector": {
+    "first_seen": "2026-08-31",
+    "stars": 15394,
+    "verdict": "TAKEN",
+    "note": "skill-scanning check families -> omnigent/orchestration/skill_audit (S14)"
+  },
+  "NirDiamant/Agent_Memory_Techniques": {
+    "first_seen": "2026-08-31",
+    "stars": 945,
+    "verdict": "WATCH",
+    "note": "30 runnable notebooks on memory techniques; taxonomy source for memory work"
+  },
+  "StackOneHQ/defender": {
+    "first_seen": "2026-08-31",
+    "stars": 119,
+    "verdict": "TAKEN",
+    "note": "tool-output scanning framing -> memory injection corpus (S3); classifier itself still a WATCH"
+  },
+  "VictorTaelin/OptMem": {
+    "first_seen": "2026-08-31",
+    "stars": 1487,
+    "verdict": "SKIP",
+    "note": "no license at all - idea only, code cannot be borrowed"
+  },
+  "agentgateway/agentgateway": {
+    "first_seen": "2026-08-31",
+    "stars": 4659,
+    "verdict": "WATCH",
+    "note": "agentic proxy for agents and MCP servers"
+  },
+  "can1357/isobox": {
+    "first_seen": "2026-08-31",
+    "stars": 23,
+    "verdict": "WATCH",
+    "note": "one capability model compiled to Seatbelt/gVisor/AppContainer; Windows-sandbox gap"
+  },
+  "ccusage/ccusage": {
+    "first_seen": "2026-08-31",
+    "stars": 18248,
+    "verdict": "TAKEN",
+    "note": "5-hour billing-block math -> omnigent/research/usage_blocks (S7)"
+  },
+  "clawkwork/clawk": {
+    "first_seen": "2026-08-31",
+    "stars": 1002,
+    "verdict": "WATCH",
+    "note": "disposable Linux VM per agent"
+  },
+  "clawplays/ospec": {
+    "first_seen": "2026-08-31",
+    "stars": 485,
+    "verdict": "WATCH",
+    "note": "evidence-artifact format for plan-act-verify; overlaps FS-OMNI-11 receipts"
+  },
+  "comet-ml/opik": {
+    "first_seen": "2026-08-31",
+    "stars": 21711,
+    "verdict": "WATCH",
+    "note": "self-hosted tracing plus LLM-judge evals; heavier than Laminar"
+  },
+  "eneskirca/nodeterm": {
+    "first_seen": "2026-08-31",
+    "stars": 1363,
+    "verdict": "SKIP",
+    "note": "license unclear (NOASSERTION) - cannot borrow code"
+  },
+  "funador/claude-code-merge-queue": {
+    "first_seen": "2026-08-31",
+    "stars": 124,
+    "verdict": "WATCH",
+    "note": "local merge queue for parallel agents; speaks to our lane collisions"
+  },
+  "headroomlabs-ai/headroom": {
+    "first_seen": "2026-08-31",
+    "stars": 68195,
+    "verdict": "WATCH",
+    "note": "compress tool outputs before the model; no consumer outside runner/** for us yet"
+  },
+  "iAmCorey/Wake": {
+    "first_seen": "2026-08-31",
+    "stars": 710,
+    "verdict": "TAKEN",
+    "note": "scored 8; vendor-native transcript map -> omnigent/research/transcript_stats (S4)"
+  },
+  "kenryu42/cc-safety-net": {
+    "first_seen": "2026-09-01",
+    "stars": 1517,
+    "verdict": "TAKEN",
+    "note": "pre-execution credential guard -> secret_file_access policy (S18)"
+  },
+  "kirodotdev/KiroCrew": {
+    "first_seen": "2026-08-31",
+    "stars": 3485,
+    "verdict": "WATCH",
+    "note": "self-improving workspace from the vendor behind our kiro-native harness"
+  },
+  "lmnr-ai/lmnr": {
+    "first_seen": "2026-08-31",
+    "stars": 3213,
+    "verdict": "WATCH",
+    "note": "OTel span conventions for agent runs; adopt if we emit traces per pane turn"
+  },
+  "mikehasa/agentacct": {
+    "first_seen": "2026-08-31",
+    "stars": 682,
+    "verdict": "TAKEN",
+    "note": "scored 9; evidence tiers and attribution confidence -> omnigent/orchestration/evidence_tier (S11)"
+  },
+  "mksglu/context-mode": {
+    "first_seen": "2026-08-31",
+    "stars": 20280,
+    "verdict": "SKIP",
+    "note": "license unclear (NOASSERTION); context-window optimization idea noted only"
+  },
+  "modelcontextprotocol/inspector": {
+    "first_seen": "2026-08-31",
+    "stars": 10797,
+    "verdict": "WATCH",
+    "note": "official MCP testing tool; CLI mode could smoke-test configured servers"
+  },
+  "modiqo/waggle": {
+    "first_seen": "2026-08-31",
+    "stars": 667,
+    "verdict": "WATCH",
+    "note": "compact attributed artifact refs for handoffs; overlaps FS-OMNI-11 EvidenceRef"
+  },
+  "nizos/tdd-guard": {
+    "first_seen": "2026-08-31",
+    "stars": 2319,
+    "verdict": "WATCH",
+    "note": "hook plus test-reporter receipts as a DENY-until-green gate"
+  },
+  "pax-beehive/paxm": {
+    "first_seen": "2026-08-31",
+    "stars": 433,
+    "verdict": "WATCH",
+    "note": "provider-neutral persistent memory for exactly our CLI set; closest analogue to agent_memory"
+  },
+  "protectai/llm-guard": {
+    "first_seen": "2026-08-31",
+    "stars": 3206,
+    "verdict": "SKIP",
+    "note": "ARCHIVED - do not build on it"
+  },
+  "smithersai/claude-p": {
+    "first_seen": "2026-08-31",
+    "stars": 391,
+    "verdict": "SKIP",
+    "note": "no license; drives the interactive Claude Code TUI as claude -p, idea only"
+  },
+  "snyk/agent-scan": {
+    "first_seen": "2026-08-31",
+    "stars": 2986,
+    "verdict": "TAKEN",
+    "note": "tool-poisoning framing -> mcp_tool_drift (S10) and skill_audit (S14)"
+  },
+  "sodiumsun/agenttrail": {
+    "first_seen": "2026-08-31",
+    "stars": 571,
+    "verdict": "TAKEN",
+    "note": "scored 8; declared-vs-observed drift -> drift_check (S5)"
+  },
+  "wang2122/sprix-sage-router": {
+    "first_seen": "2026-08-31",
+    "stars": 2958,
+    "verdict": "WATCH",
+    "note": "scored 6; per-skill Beta trust needs an outcome signal we lack; watcher ratio suggests promoted stars"
+  },
+  "xichan96/dinotty": {
+    "first_seen": "2026-08-31",
+    "stars": 669,
+    "verdict": "WATCH",
+    "note": "multi-device terminal server with server-side VTE; speaks to the tmux-less Windows gap"
+  },
+  "yetone/cumora": {
+    "first_seen": "2026-08-31",
+    "stars": 3349,
+    "verdict": "TAKEN",
+    "note": "scored 9; freshness gate and duplicate refusal -> council admission kernel (S6)"
+  }
+}
