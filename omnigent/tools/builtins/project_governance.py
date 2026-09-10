@@ -1,0 +1,123 @@
+"""Chat tools for a durable project council and its specialist team."""
+
+from typing import Any
+
+from omnigent.tools.base import Tool
+
+
+class ProjectManageTool(Tool):
+    @classmethod
+    def name(cls) -> str:
+        return "project_manage"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Prepare and govern a project in the existing chat. Read/catalog, then preflight "
+            "the selected routes before accepting a roster. preflight payload {routes:[name]} "
+            "checks this host; unknown auth is not proof of readiness. On provider failure, "
+            "the chair may revise to an available allowed route preserving independent families. "
+            "start/revise payload: passport {goal,outcome,scope_in,scope_out,acceptance,tools,"
+            "environment,first_milestone}, members [{id,role,route,supervisor_id,charter,scope}], "
+            "limits {max_active,max_dispatches,max_per_account,time_budget_seconds?}. "
+            "Roles: product,technical,delivery "
+            "(exactly one each, distinct configured model families), manager,worker. "
+            "Council supervisors are null; other members name their superior. Scope is a relative "
+            "directory within the project workspace. Use catalog routes, not invented models. "
+            "read returns a bounded overview by default; read payload section may be proposals, "
+            "discussion, decision, members, reservations, passport, or memory. Read large "
+            "sections separately; use payload key to retrieve one truncated proposal, "
+            "discussion, or passport field. Never inspect internal MCP cache files. "
+            "propose {text} is a blind council submission of at most 6000 characters; "
+            "discuss {text,objection} follows all "
+            "three proposals; decide {summary,resolutions:{discussion_id:text}} follows three "
+            "discussions; resolutions contains ONLY objection=true discussion ids, or {} "
+            "when there are no objections. remember {text} preserves your project-local memory. "
+            "release {reservation_id} frees a dispatch with persisted completion output. "
+            "abandon {reservation_id,reason} explicitly frees a terminal bound dispatch that "
+            "cannot produce completion output and preserves the reason for audit; never use it "
+            "for an active child. Mutations require the current "
+            "expected_revision from read. Explain proposals and decisions to the user as chat, "
+            "never ask the user to author JSON. Use project_delegate to assign accepted members."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "catalog",
+                                "preflight",
+                                "read",
+                                "start",
+                                "revise",
+                                "propose",
+                                "discuss",
+                                "decide",
+                                "remember",
+                                "release",
+                                "abandon",
+                            ],
+                        },
+                        "payload": {"type": "object", "additionalProperties": True},
+                        "expected_revision": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Required for every mutation; start uses 0. "
+                                "Read first for other actions."
+                            ),
+                        },
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+class ProjectDelegateTool(Tool):
+    @classmethod
+    def name(cls) -> str:
+        return "project_delegate"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Launch or continue one assigned project member through the existing worker harness. "
+            "Council can run during preparation; development waits for a decision. Only the "
+            "assigned superior or project chair can dispatch. Preserves member identity and "
+            "memory, enforces accepted concurrency/account budgets. Returns a normal child "
+            "session handle and reservation id. Await sys_task_result with task_id, work_id "
+            "and wait_seconds=60; do not repeatedly poll result/inbox. Release the reservation "
+            "via project_manage once the session is idle. If the terminal child has no persisted "
+            "completion output, use project_manage abandon with a factual reason. "
+            "Overlapping worker scopes must serialize. "
+            "An uncertain launch must be reconciled by session history, never blindly retried."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "member_id": {"type": "string"},
+                        "input": {"type": "string", "maxLength": 16000},
+                        "expected_revision": {"type": "integer", "minimum": 0},
+                    },
+                    "required": ["member_id", "input", "expected_revision"],
+                    "additionalProperties": False,
+                },
+            },
+        }
