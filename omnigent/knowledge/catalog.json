@@ -1,0 +1,325 @@
+{
+  "source": {
+    "repo": "https://github.com/liquidslr/system-design-notes",
+    "sha": "9d8388721e7231442763ad37398b8d82224aa68f",
+    "note": "Chapter titles only as index. Card summaries are FS operational notes, not the book text."
+  },
+  "groups": [
+    {
+      "id": "system-design",
+      "title": "Distributed system design",
+      "cards": [
+        {
+          "id": "system-design/framework",
+          "title": "Four-step design pass",
+          "tags": ["framework", "scope", "api", "bottleneck"],
+          "path": "03. System Design Framework",
+          "summary": "Before drawing boxes: (1) lock scope — features, scale, latency, consistency; (2) one high-level data path and get buy-in; (3) deep-dive the bottleneck (storage, fan-out, hotspot) with numbers; (4) list failures and what you deferred. Do not start at a database brand."
+        },
+        {
+          "id": "system-design/estimation",
+          "title": "Back-of-the-envelope",
+          "tags": ["qps", "storage", "latency", "capacity"],
+          "path": "02. Back Of the Envelope Estimation",
+          "summary": "Estimate QPS, storage, and bandwidth before picking stores. Memory ~100ns, SSD ~150us, DC RTT ~0.5ms, cross-region ~150ms. If the working set fits in RAM, prefer cache+stateless compute; if writes dominate, design the log first."
+        },
+        {
+          "id": "system-design/scale",
+          "title": "Scale from one box",
+          "tags": ["stateless", "cache", "shard", "cdn", "replica"],
+          "path": "01. Scaling",
+          "summary": "Order of moves: single box → separate DB → replica reads → cache → CDN → stateless web tier → shard writes. Keep session out of the app process. Redundancy at every tier. Sharding is last, not first."
+        },
+        {
+          "id": "system-design/rate-limiter",
+          "title": "Rate limiter",
+          "tags": ["throttle", "token-bucket", "redis", "429"],
+          "path": "04. Rate Limiter",
+          "summary": "Put the limiter at the edge or API gateway, not in each handler. Token/leaky bucket for smooth bursts; sliding window if you must cap exact counts. Store counters in Redis with TTL; fail closed or open is a product choice — FS blast_radius fails closed. Return 429 + Retry-After."
+        },
+        {
+          "id": "system-design/consistent-hashing",
+          "title": "Consistent hashing",
+          "tags": ["shard", "rebalance", "vnode", "cache-ring"],
+          "path": "05. Consistent Hashing",
+          "summary": "When adding/removing cache or KV nodes, a modulo ring reshuffles almost all keys. Consistent hashing moves ~1/N. Use virtual nodes so load is even. Need it for partitioned caches and stateful shards, not for a single primary DB."
+        },
+        {
+          "id": "system-design/kv-store",
+          "title": "Key-value store",
+          "tags": ["put", "get", "replication", "quorum", "hinted-handoff"],
+          "path": "06. Key-Value Store",
+          "summary": "Small values, put/get, tunable consistency: N replicas, W writes, R reads; R+W>N for strong-ish reads. Leaderless designs use hinted handoff and anti-entropy. If you need transactions, this is the wrong store."
+        },
+        {
+          "id": "system-design/unique-id",
+          "title": "Distributed unique IDs",
+          "tags": ["snowflake", "uuid", "ticket", "clock"],
+          "path": "07. Unique ID",
+          "summary": "UUID is simple and unordered (hurts B-tree indexes). Ticket DB is sequential and a hotspot. Snowflake-style: time + worker + seq — sortable, no extra round-trip, needs clock discipline. Pick by whether IDs must sort and whether you can trust node clocks."
+        },
+        {
+          "id": "system-design/url-shortener",
+          "title": "URL shortener",
+          "tags": ["hash", "redirect", "301", "base62"],
+          "path": "08. URL Shortener",
+          "summary": "Write path: hash or ticket → base62 id → store long URL. Read path: cache then KV, 301 vs 302 (301 caches at CDN, harder to change). Handle collisions and abuse (rate limit + malware scan). Analytics is a separate async pipeline."
+        },
+        {
+          "id": "system-design/crawler",
+          "title": "Web crawler",
+          "tags": ["frontier", "politeness", "dedup", "robots"],
+          "path": "09. Web Crawler",
+          "summary": "URL frontier (priority queue), politeness per host, DNS cache, content seen-hash to skip dupes, respect robots.txt. Scale with many workers; the hard part is the frontier and duplicate detection, not HTML parse."
+        },
+        {
+          "id": "system-design/notification",
+          "title": "Notification system",
+          "tags": ["push", "sms", "email", "queue", "opt-out"],
+          "path": "10. Notification System",
+          "summary": "Ingest events → queue per channel (APNS/FCM, SMS, email) → workers with retry/backoff. Soft real-time, not exactly-once. Honor opt-out in the hot path. Template + preference store off the send workers. Dedup by event id."
+        },
+        {
+          "id": "system-design/chat",
+          "title": "Chat system",
+          "tags": ["websocket", "presence", "fanout", "history"],
+          "path": "12. Chat System",
+          "summary": "Persistent connection (WebSocket) to a connection/chat server; API servers stay for login/profile. Presence is a separate TTL heartbeat store. 1:1 messages go to a store then push; groups fan-out or read-fan-in depending on size. History is a different workload than the live socket."
+        },
+        {
+          "id": "system-design/news-feed",
+          "title": "News feed",
+          "tags": ["fanout-on-write", "fanout-on-read", "timeline"],
+          "path": "11. News Feed",
+          "summary": "Fan-out on write: push to followers' timelines (fast read, costly celebrity writes). Fan-out on read: pull from followees at read time (cheap write, slow read). Hybrid: push for normal users, pull for celebrities. Cache the home timeline; ranking is a later stage."
+        }
+      ]
+    },
+    {
+      "id": "diagrams",
+      "title": "Editorial diagrams",
+      "source": {
+        "repo": "https://github.com/cathrynlavery/diagram-design",
+        "sha": "8d8b2993ee2256ee7dfc0eeb3b5713aba3b60792"
+      },
+      "cards": [
+        {
+          "id": "diagrams/editorial-svg",
+          "title": "Draw SVG, not Mermaid",
+          "tags": ["architecture", "flowchart", "sequence", "svg", "mermaid"],
+          "path": "skills/diagram-design/SKILL.md",
+          "summary": "When a schematic would teach more than a paragraph, load_skill diagram-design and emit self-contained HTML+SVG. Orthogonal arrows, ≤9 nodes, one gold focal, no Mermaid fences. Do not load the upstream 38 type files."
+        }
+      ]
+    },
+    {
+      "id": "agent-skills",
+      "title": "Installed FS skills",
+      "source": {
+        "repo": "https://github.com/vercel-labs/skills",
+        "sha": "80feb48868972d518436f26711509bc78595b5cb"
+      },
+      "cards": [
+        {
+          "id": "agent-skills/find-local",
+          "title": "Find local skills first",
+          "tags": ["find-skills", "npx", "skills.sh"],
+          "path": "skills/find-skills/SKILL.md",
+          "summary": "Before inventing a workflow, load_skill find-skills and match against already installed FS skills and knowledge_library. Do not run npx skills add or skills.sh search unless the owner explicitly asked to hunt GitHub."
+        }
+      ]
+    },
+    {
+      "id": "agentic-engineering",
+      "title": "Agentic engineering (ECC idea)",
+      "source": {
+        "repo": "https://github.com/affaan-m/ECC",
+        "sha": "c9148d0bb239ed01a95724a5928b98cdf9c30658"
+      },
+      "cards": [
+        {
+          "id": "agentic-engineering/15-min-eval",
+          "title": "15-minute units, eval-first, cost routing",
+          "tags": ["15-min", "eval-first", "routing", "ecc", "cost"],
+          "path": "skills/agentic-engineering/SKILL.md",
+          "summary": "Before slicing an engineering DAG, load_skill agentic-engineering. Units ≤15 min, independently verifiable, one dominant risk. Write capability+regression evals before implement. Route cheap FS workers for boilerplate, mid for implementation, frontier for architecture. Never npx ecc-universal; do not vendor 291 skills."
+        }
+      ]
+    },
+    {
+      "id": "ui-design",
+      "title": "UI design",
+      "source": {
+        "repo": "familiar-studio:curated-knowledge",
+        "sha": "c0597eede6a60c97dd3d3913bf5bcbd9f4feeb715c92d33164337b08a00ec5ec",
+        "note": "Original FS guidance. sha is SHA256 of the group cards, not an upstream Git commit."
+      },
+      "cards": [
+        {
+          "id": "ui-design/states",
+          "title": "Design complete interaction states",
+          "tags": [
+            "design",
+            "layout",
+            "states",
+            "дизайн",
+            "состояния"
+          ],
+          "path": "omnigent/knowledge/catalog.json#ui-design/states",
+          "summary": "Start from the user goal and main action. Define main, empty, loading, error and success states; include retry and recovery. Give every important control a visible label and observable response. Record reversible design choices and proceed without asking for routine approval."
+        },
+        {
+          "id": "ui-design/hierarchy",
+          "title": "Visual hierarchy and layout",
+          "tags": [
+            "typography",
+            "spacing",
+            "layout",
+            "design",
+            "типографика",
+            "макет"
+          ],
+          "path": "omnigent/knowledge/catalog.json#ui-design/hierarchy",
+          "summary": "Use a consistent spacing scale, readable type hierarchy and clear primary action. Check narrow and wide layouts with real-length content. Render the design and inspect screenshots for clipping, overlaps and weak contrast; source code alone is not visual evidence."
+        }
+      ]
+    },
+    {
+      "id": "frontend",
+      "title": "Frontend implementation",
+      "source": {
+        "repo": "familiar-studio:curated-knowledge",
+        "sha": "e7f1a8fad64c5cd147ab1483a1dabcba4915e33daee13811d54495a08a34b1af",
+        "note": "Original FS guidance. sha is SHA256 of the group cards, not an upstream Git commit."
+      },
+      "cards": [
+        {
+          "id": "frontend/state",
+          "title": "UI state and API contracts",
+          "tags": [
+            "frontend",
+            "react",
+            "state",
+            "forms",
+            "фронтенд",
+            "формы"
+          ],
+          "path": "omnigent/knowledge/catalog.json#frontend/state",
+          "summary": "Implement from the accepted design and API contract. Model loading, success and failure explicitly; prevent stale responses from overwriting newer input. Preserve user input across recoverable errors. Validate actual interactions and report browser console errors separately from backend failures."
+        },
+        {
+          "id": "frontend/accessibility",
+          "title": "Interaction and accessibility checks",
+          "tags": [
+            "keyboard",
+            "accessibility",
+            "responsive",
+            "frontend",
+            "доступность"
+          ],
+          "path": "omnigent/knowledge/catalog.json#frontend/accessibility",
+          "summary": "Use semantic controls, programmatic labels and visible focus. Exercise keyboard navigation, form validation and narrow viewport behavior in the browser. Verify corrected behavior with a focused test or reproducible interaction; a screenshot alone does not prove interaction correctness."
+        }
+      ]
+    },
+    {
+      "id": "backend",
+      "title": "Backend implementation",
+      "source": {
+        "repo": "familiar-studio:curated-knowledge",
+        "sha": "efb7e07553c451fd38a8f6b06148f78921a746671ed14cc5170fad881225c9fb",
+        "note": "Original FS guidance. sha is SHA256 of the group cards, not an upstream Git commit."
+      },
+      "cards": [
+        {
+          "id": "backend/contracts",
+          "title": "Service boundaries and failures",
+          "tags": [
+            "backend",
+            "api",
+            "validation",
+            "бэкенд",
+            "контракт"
+          ],
+          "path": "omnigent/knowledge/catalog.json#backend/contracts",
+          "summary": "Inspect real callers before changing a service. Validate input at the boundary, preserve documented error semantics and test successful and rejected requests. Distinguish dependency failure from empty data. Do not claim integration from an unused function or mock-only success."
+        },
+        {
+          "id": "backend/persistence",
+          "title": "Persistence and retry safety",
+          "tags": [
+            "database",
+            "storage",
+            "transaction",
+            "retry",
+            "база",
+            "транзакция"
+          ],
+          "path": "omnigent/knowledge/catalog.json#backend/persistence",
+          "summary": "Identify the transaction boundary and durable identity before mutation. Test duplicate requests, concurrent writes and interruption at commit/response boundaries. Retry only when the prior outcome is known or the operation is idempotent. Verify migrations on an authorized fixture; never infer permission to alter production data."
+        }
+      ]
+    },
+    {
+      "id": "quality",
+      "title": "Independent quality review",
+      "source": {
+        "repo": "familiar-studio:curated-knowledge",
+        "sha": "e6289a6e1cf42fbfa8cfa08e9bb7d2617052c2feb3754a8685d5bc2adc94c5b1",
+        "note": "Original FS guidance. sha is SHA256 of the group cards, not an upstream Git commit."
+      },
+      "cards": [
+        {
+          "id": "quality/artifacts",
+          "title": "Review exact candidate artifacts",
+          "tags": [
+            "quality",
+            "review",
+            "digest",
+            "ревью",
+            "качество"
+          ],
+          "path": "omnigent/knowledge/catalog.json#quality/artifacts",
+          "summary": "Bind findings to exact candidate paths and digests. Compare observed behavior with acceptance, reproduce material defects and record expected versus actual behavior. Keep review read-only; return fixes to the artifact owner and recheck changed bytes."
+        },
+        {
+          "id": "quality/evidence",
+          "title": "Evidence and failure coverage",
+          "tags": [
+            "tests",
+            "failure",
+            "evidence",
+            "проверка",
+            "ошибка"
+          ],
+          "path": "omnigent/knowledge/catalog.json#quality/evidence",
+          "summary": "Check the real trigger-to-consumer-to-result path and relevant refusal, missing dependency and recovery cases. Separate executed checks from inference and author claims. A green unrelated test or an idle process is not proof of delivery."
+        }
+      ]
+    },
+    {
+      "id": "engineering-practice",
+      "title": "General engineering practice",
+      "source": {
+        "repo": "familiar-studio:curated-knowledge",
+        "sha": "6fbc114860d569b10f62a9c050d2e54985f50f437dd7b9831323ea3ee5b53f73",
+        "note": "Original FS guidance. sha is SHA256 of the group cards, not an upstream Git commit."
+      },
+      "cards": [
+        {
+          "id": "engineering-practice/bounded-work",
+          "title": "Bounded reproducible work",
+          "tags": [
+            "scope",
+            "task",
+            "verification",
+            "задача",
+            "проверка"
+          ],
+          "path": "omnigent/knowledge/catalog.json#engineering-practice/bounded-work",
+          "summary": "Read the assigned scope and acceptance before changing files. Preserve unrelated work, declare the durable task and collect reproducible checks on final bytes. Record assumptions and unresolved blockers. If a domain specialty is missing, ask the supervisor to assign it rather than loading unrelated library material."
+        }
+      ]
+    }
+  ]
+}
