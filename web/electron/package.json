@@ -1,0 +1,161 @@
+{
+  "name": "familiar-studio-desktop-electron",
+  "productName": "Familiar Studio",
+  "version": "0.12.0-dev.0",
+  "description": "Familiar Studio desktop shell (Electron edition) — a thin native wrapper around the server-served web UI.",
+  "private": true,
+  "main": "src/main.js",
+  "homepage": "https://github.com/RavenFS2/familiar-studio-platform",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/RavenFS2/familiar-studio-platform.git"
+  },
+  "author": {
+    "name": "Familiar Studio"
+  },
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron .",
+    "test": "node --test",
+    "build": "electron-builder",
+    "build:mac": "electron-builder --mac",
+    "build:mac:release": "OMNIGENT_NOTARIZE_DMG=true electron-builder --mac -c.mac.notarize=true -c.dmg.sign=true",
+    "build:linux": "electron-builder --linux",
+    "build:win": "electron-builder --win",
+    "build:overlay": "pnpm --filter web run build:overlay",
+    "predev": "pnpm run build:overlay",
+    "prestart": "pnpm run build:overlay",
+    "build:backend": "node build/buildBackend.js",
+    "build:backend:win": "node build/buildBackend.js --target win32",
+    "prebuild": "pnpm run build:overlay",
+    "prebuild:mac": "pnpm run build:overlay",
+    "prebuild:mac:release": "pnpm run build:overlay",
+    "prebuild:linux": "pnpm run build:overlay",
+    "prebuild:win": "pnpm run build:overlay && pnpm run build:backend:win"
+  },
+  "devDependencies": {
+    "electron": "^42.3.2",
+    "electron-builder": "^26.0.0",
+    "playwright": "^1.62.1"
+  },
+  "build": {
+    "appId": "studio.familiar.desktop",
+    "productName": "Familiar Studio",
+    "directories": {
+      "output": "dist"
+    },
+    "protocols": [
+      {
+        "name": "Familiar Studio session link",
+        "schemes": [
+          "familiarstudio",
+          "omnigent"
+        ]
+      }
+    ],
+    "publish": null,
+    "afterPack": "build/afterPack.js",
+    "afterAllArtifactBuild": "build/afterAllArtifactBuild.js",
+    "files": [
+      "src/**/*",
+      "setup/**/*",
+      "find/**/*",
+      "return-banner/**/*",
+      "icons/**/*",
+      "overlay/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../platform-assets",
+        "to": "platform-assets",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "backend-dist",
+        "to": "backend",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "icons/icon.icns",
+      "artifactName": "${productName}-${version}-${arch}-mac.${ext}",
+      "hardenedRuntime": true,
+      "entitlements": "signing/entitlements.mac.plist",
+      "entitlementsInherit": "signing/entitlements.mac.inherit.plist",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Familiar Studio uses the microphone for voice dictation in the message composer.",
+        "CFBundleIconName": "AppIcon"
+      },
+      "gatekeeperAssess": false,
+      "notarize": false,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ]
+    },
+    "dmg": {
+      "artifactName": "${productName}-${version}-${arch}.${ext}",
+      "background": "dmg/background.tiff",
+      "window": {
+        "width": 640,
+        "height": 465
+      },
+      "iconSize": 96,
+      "contents": [
+        {
+          "x": 170,
+          "y": 100
+        },
+        {
+          "x": 470,
+          "y": 100,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    },
+    "linux": {
+      "icon": "icons/icon.png",
+      "category": "Development",
+      "maintainer": "Familiar Studio",
+      "target": [
+        "AppImage",
+        "deb"
+      ]
+    },
+    "nsis": {
+      "include": "build/installer.nsh"
+    },
+    "win": {
+      "icon": "icons/icon.ico",
+      "signtoolOptions": {
+        "sign": "build/signWindows.js",
+        "signingHashAlgorithms": ["sha256"]
+      },
+      "target": [
+        "nsis"
+      ]
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.3.9",
+    "js-yaml": "^4.3.0"
+  }
+}
