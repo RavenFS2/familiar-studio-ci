@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "scenario": "beta-parallel-recovery-v1",
+  "roles": ["parent", "A", "B", "C", "denied", "restarted"],
+  "parallel": ["A", "B"],
+  "dependency": {"worker": "C", "requires_observed_check": "A"},
+  "required_provider_count": 2,
+  "required_signatures": ["desktop", "backend", "installer"],
+  "required_marker_roles": ["A", "B", "C", "restarted"],
+  "maximum_marker_bytes": 65536,
+  "note": "Run only on the exact signed package, using disposable scopes. Fixture tests are not live proof."
+}
