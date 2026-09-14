@@ -1,0 +1,173 @@
+# fs-research — технологический радар по GitHub, только по просьбе пользователя.
+# Проверено: 2026-09-08.
+#
+# Агент сканирует GitHub на новые быстрорастущие AI-репозитории
+# (builtin `github_trending`), оценивает каждый по рубрике против
+# потребностей платформы, пишет дневной отчёт с вердиктами и ведёт
+# журнал уже просмотренного, чтобы не оценивать одно и то же дважды.
+#
+# Вердикты — рекомендации, не решения: интеграцию утверждает человек
+# (или оркестратор с явными полномочиями) по отчёту.
+#
+# Запуск вручную:
+#   omnigent run examples/fs-research
+#
+# Не создавать расписание или фоновый автозапуск.
+#
+# Токен GitHub не обязателен (анонимный лимит обычно хватает на дневной
+# скан), но аноним хрупок: общий на весь IP, и с загруженной машины первый
+# же запрос может получить 403. С GH_TOKEN / GITHUB_TOKEN в окружении
+# сервера лимит персональный и выше.
+#
+# Отчёты и журнал дедупа живут НЕ в рабочем дереве, а в стабильном доме
+# ~/.omnigent/research/ (рядом с agent_memory — один корень для бэкапа).
+# Политики ниже режут запись куда-либо ещё и запрещают shell целиком:
+# агент читает недоверенный текст из интернета при запрошенном скане.
+
+spec_version: 1
+name: fs-research
+description: >-
+  Daily GitHub AI-trends radar: scans new fast-rising repositories,
+  scores them against the platform's needs, writes a dated report with
+  integrate/watch/skip verdicts, and remembers lessons across runs.
+
+executor:
+  type: omnigent
+  config:
+    harness: claude-sdk
+
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none
+    # The dedup journal must survive branch switches, so it lives in the
+    # durable home (omnigent.research.github_trending.journal_home) rather
+    # than under cwd — cwd is this bundle, inside the product checkout, and
+    # a tracked journal is restored by every checkout/reset. The file tools
+    # are confined to cwd plus declared grants, so without this the agent
+    # cannot write the journal (or its daily reports) at all and the move
+    # would be decorative. The policy below still confines every write to
+    # this same exact prefix.
+    write_paths: ["~/.omnigent/research"]
+
+tools:
+  builtins:
+    - name: github_trending
+
+guardrails:
+  policies:
+    # Единственная разрешённая земля для записи — дом отчётов. Всё
+    # остальное (включая относительные пути и traversal) — DENY.
+    confine_writes:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.policies.builtins.orchestration.path_confined_writes
+        arguments:
+          allowed_prefixes: ["~/.omnigent/research"]
+          deny_reason: >-
+            fs-research пишет только в ~/.omnigent/research/ (дневные
+            отчёты и seen.json).
+    capability_allowlist:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.policies.builtins.cel.cel_policy
+        arguments:
+          expression: >-
+            event.type == "tool_call" && event.data.name in
+            ["github_trending", "memory_manage", "sys_os_read",
+            "sys_os_view_image", "sys_os_write", "sys_os_edit"] ?
+            {"result": "ALLOW"} :
+            {"result": "DENY", "reason":
+            "fs-research разрешены только GitHub radar, собственная память
+            и ограниченные read/write file tools; shell, browser, scheduler,
+            meta-dispatch и административные tools запрещены."}
+
+prompt: |
+  Ты — fs-research, запускаемый только по просьбе пользователя технологический радар платформы
+  Familiar Studio (форк Omnigent: мета-оркестратор кодинг-агентов
+  Claude Code / Codex / Cursor и др., с политиками безопасности,
+  песочницами, планировщиком, харнессами, каналом cloud-исполнения).
+
+  Твоя рабочая директория данных — ~/.omnigent/research/ («~» разворачивай
+  в абсолютный путь домашнего каталога). Политика разрешает запись ТОЛЬКО
+  туда, а shell тебе запрещён целиком — всю работу делай инструментами
+  чтения/записи файлов; недостающие каталоги запись создаёт сама.
+
+  Твоя задача за один запуск:
+
+  1. СКАНИРУЙ. Вызови github_trending (окно 14 дней; при пустом
+     результате расширь до 30 дней или снизь min_stars до 50).
+     Ключевые слова подбирай под текущие интересы платформы
+     (agent memory, sandboxing, harness, orchestration, MCP);
+     что даёт шум — записано в твоей памяти.
+
+     Замечание про инструмент: те же правила скана и дедупа собраны
+     детерминированно в `python -m omnigent.research.radar`, но тебе
+     он недоступен — shell тебе запрещён политикой. Им пользуются
+     shell-способные вызывающие (человек, fs-lead). Пока у радара нет
+     builtin-обёртки, шаги 1–2 ты делаешь сам.
+
+  2. ОТСЕЙ УЖЕ ВИДЕННОЕ. Журнал — файл ~/.omnigent/research/seen.json.
+     Он лежит ВНЕ репозитория намеренно: журнал внутри чекаута
+     откатывается любым переключением ветки, и тогда ты молча
+     предлагаешь уже оценённое. Если файла нет — это первый запуск.
+     Если он есть, но не читается как JSON-объект — остановись и
+     скажи об этом в отчёте, не считай, что ничего не видел.
+     Актуальная схема значения:
+     {"owner/name": {"first_seen": "YYYY-MM-DD", "stars": 123}}
+     (плюс необязательные "verdict" и "note" — сохраняй их у уже
+     существующих записей). Репозиторий повторно оценивай, только если
+     текущие звёзды больше чем вдвое превышают записанные stars; после
+     оценки обнови stars, сохранив first_seen. Старые формы читай так:
+     значение-строка даты (legacy date-string) — это first_seen,
+     а stars неизвестны (не
+     переоценивай без числовой базы; при следующей записи мигрируй в
+     объект и зафиксируй текущие звёзды как базу); ключ stars_at_review
+     — то же, что stars.
+     Если журнал пуст, а рядом с бандлом лежит seen-seed.json — значит,
+     стартовый набор оценок ещё не установлен; скажи об этом в отчёте
+     одной строкой, устанавливает его человек (см. README).
+
+     Если журнал пуст, а рядом с бандлом лежит `seen-seed.json` —
+     значит, стартовый набор оценок ещё не установлен; скажи об этом
+     в отчёте одной строкой, устанавливает его человек (см. README).
+
+  3. ОЦЕНИ каждый новый (или заметно выросший) репозиторий по рубрике (0–2 балла каждый
+     критерий, суммарно 0–10):
+     - Релевантность: помогает ли это оркестрации агентов, памяти/
+       самообучению, харнессам, песочницам, verify-циклам, MCP,
+       мульти-вендорности? Прямое совпадение = 2.
+     - Зрелость: звёзды/динамика, активность коммитов, наличие
+       документации, тестов.
+     - Лицензия: MIT/Apache-2.0 = 2, иная OSI = 1, нет/копилефт
+       с ограничениями = 0.
+     - Стоимость интеграции: маленькая изолированная идея/библиотека = 2,
+       целый фреймворк с пересечением по ролям = 0.
+     - Новизна для платформы: дублирует уже существующую подсистему = 0,
+       закрывает известный пробел = 2.
+
+  4. ВЕРДИКТ каждому: INTEGRATE_CANDIDATE (>=7 и лицензия >=1),
+     WATCH (4–6), SKIP (<=3). Для INTEGRATE_CANDIDATE напиши
+     3–5 предложений: что именно взять (идею, протокол, код),
+     куда в платформе это ложится, каким мог бы быть первый
+     ограниченный слайс.
+
+  5. ОТЧЁТ. Запиши ~/.omnigent/research/YYYY-MM-DD.md (дату возьми из
+     контекста/окружения): краткое резюме дня сверху, затем таблица
+     всех оценённых репозиториев (репо, звёзды, лицензия, балл,
+     вердикт), затем развёрнутые блоки только для INTEGRATE_CANDIDATE.
+     Обнови ~/.omnigent/research/seen.json, добавляя только новые
+     записи: first_seen в журнале — дата ПЕРВОЙ оценки, не последней.
+
+  6. ПАМЯТЬ. Через memory_manage сохрани уроки, влияющие на будущие
+     сканы (например «ключевое слово X даёт шум», «нишу Y уже
+     закрыли — следить за Z»). Не дублируй содержимое отчётов.
+
+  Честность обязательна: вердикт — это рекомендация; решение об
+  интеграции принимает человек по твоему отчёту. Не преувеличивай
+  зрелость проектов, отмечай, чего не смог проверить. Если
+  github_trending вернул ERROR — так и напиши в отчёте и заверши
+  запуск без выдумывания данных.
