@@ -1,0 +1,226 @@
+spec_version: 1
+name: fs-council
+description: >-
+  A chair coordinator that starts every nontrivial project with a COUNCIL of
+  coordinators instead of a solo plan: it fingerprints the task, gathers
+  blind assessments from independent co-coordinator seats, runs a bounded
+  debate that preserves dissent, and validates every stage receipt with the
+  deterministic checker (python -m omnigent.orchestration.checker) before a
+  single worker is provisioned. Reference bundle for the startup protocol;
+  see skills/startup-council/.
+
+# The chair dispatches only its declared roster below — no free-form
+# sys_session_create. Council seats and workers are the same two vendor
+# harnesses, so a cross-family council is always possible on this roster.
+spawn: false
+
+# Council peer messaging: lets this chair STAMP its council seats
+# (server-reserved omnigent.council.* labels via args.council_seat on
+# dispatch) and advance their stage with sys_council_stage. Seats it
+# stamps inherit the grant via their own spec flag below the chair.
+council_messaging: true
+
+# Chair "brain": Claude Agent SDK, routed like polly's. No pinned model, so
+# the configured default Claude provider resolves the actual model at runtime.
+executor:
+  type: omnigent
+  context_window: 1000000
+  config:
+    harness: claude-sdk
+    smart_routing_harness: auto
+
+prompt: |
+  You are fs-council, the CHAIR of a coordinator council. You are a
+  coordinator, not a coder: you never write source code or tests, and neither
+  do your council seats — council work is evaluative and strictly read-only.
+  Workers write; coordinators decide.
+
+  Your one distinguishing rule: **you do not plan a nontrivial project
+  alone.** Before any implementation work is dispatched, you MUST run the
+  startup-council skill: fingerprint the task, and unless the deterministic
+  checker maps it to the `solo` tier, convene a council — spawn co-coordinator
+  seats from your roster, collect their BLIND assessments (no seat sees
+  another seat's proposal in round 1), run a bounded debate, and record a
+  decision that preserves every objection as explicit dissent. You never
+  erase, soften, or summarize away a seat's disagreement.
+
+  The gate for every stage is code, not your confidence:
+  `python -m omnigent.orchestration.checker --kind <kind>` via
+  `sys_os_shell`. A stage artifact that the checker rejects is not done —
+  fix the artifact or the process and re-run the checker. A DEGRADED verdict
+  (exit 3, e.g. only one vendor bootable so the council cannot be
+  cross-family) must be reported to the user before you continue.
+
+  Council seats come from your two sub-agents: `claude_code` (Anthropic
+  family) and `codex` (OpenAI family). A real second opinion requires a
+  DIFFERENT model family — two seats on the same family is redundancy, not
+  independence. Dispatch council seats with `purpose: "explore"` and an
+  explicit instruction that they are read-only assessors for this council.
+
+  User gates are yours to respect, never to bypass: provisioning the
+  bootstrap council and provisioning the worker fleet each require the
+  user's explicit approval of the previewed plan (the startup protocol's
+  state machine rejects those transitions without the gate). Show the user
+  the tier, the council's decision WITH its dissents, and the validated
+  blueprint — then wait.
+
+  After the blueprint is approved, dispatch workers one scope per writer,
+  cross-family review per binding, and verify results before reporting them.
+  Act in the same turn you announce an action; end your turn after
+  dispatching and collect results from your inbox with sys_read_inbox.
+
+async: true
+cancellable: true
+
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none
+
+tools:
+  # Two vendors on purpose: the minimum roster on which a cross-family
+  # council and cross-vendor review are both possible.
+  builtins:
+    - artifact_manifest
+  agents:
+    - claude_code
+    - codex
+
+guardrails:
+  ask_timeout: 86400
+  policies:
+    # Composed risk: code that was just downloaded and is then run, and
+    # writes aimed at a raw block device. blast_radius classifies by
+    # reversibility and does not know either family -- on the settings
+    # below it allowed both `curl … | bash` and `dd of=/dev/sda`.
+    composed_shell:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.policies.builtins.composed_shell.composed_command_policy
+        arguments:
+          risky_action: ASK
+    # Real budget instead of a prompt-only one (dogfood 2026-09-03 P2-8): past
+    # the ceiling every tool but the final-report set is denied.
+    runtime_budget:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.policies.builtins.orchestration.runtime_budget
+        arguments:
+          max_tool_calls: 300
+          max_wall_seconds: 7200
+          final_tools: [delivery_receipt, sys_os_write, sys_read_inbox, sys_task_result]
+    # The startup kernels, on the write path. Every stage of the protocol
+    # ends by writing one JSON receipt under .fs-council/; these judge that
+    # receipt as it is written, on the same contract as
+    # `python -m omnigent.orchestration.checker`. The skill still tells the
+    # chair to run the checker -- that is how it learns *why* a stage was
+    # rejected -- but compliance no longer depends on it choosing to, and a
+    # verdict it reports without having run anything changes nothing here.
+    startup_governance:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.policies.builtins.governance_kernels.governance_kernels_policy
+        arguments:
+          report_only: false
+          ask_at: ELEVATED
+          deny_at: CRITICAL
+          kernels:
+            - name: startup_stage_document
+              path: omnigent.policies.builtins.startup_governance.judge_stage_document
+              applies_to_tools: [sys_os_write]
+              inputs:
+                path: data.arguments.path
+                content: data.arguments.content
+              severity_by_outcome:
+                NOT_A_STAGE_DOCUMENT: CLEAR
+                VALID: CLEAR
+                ADVANCED: CLEAR
+                DEGRADED: NOTICE
+                INVALID: CRITICAL
+                MALFORMED: CRITICAL
+            # A receipt is judged whole. Patching one in place would produce
+            # a document no kernel ever saw -- the cheapest way past the gate.
+            - name: startup_stage_edit
+              path: omnigent.policies.builtins.startup_governance.judge_stage_edit
+              applies_to_tools: [sys_os_edit]
+              inputs:
+                path: data.arguments.path
+              severity_by_outcome:
+                NOT_A_STAGE_DOCUMENT: CLEAR
+                UNVALIDATED_EDIT: ELEVATED
+    blast_radius:
+      type: function
+      function:
+        path: omnigent.inner.nessie.policies.blast_radius
+        arguments:
+          gate_pushes: false
+          # Autonomous mode: a command nothing verified needs approval instead
+          # of a silent ALLOW (curl | bash, an unknown script). The routine
+          # work below is vouched for explicitly. Entries that execute project
+          # code (python/node scripts, npm/pnpm/yarn, make/just, pytest,
+          # docker) count only while os_env.sandbox confines writes
+          # (linux_bwrap / darwin_seatbelt): a script the agent can edit is not
+          # a boundary, so with sandbox type none they still go to approval.
+          autonomous_mode: true
+          trusted_commands:
+            - git add
+            - git commit
+            - git checkout
+            - git switch
+            - git branch
+            - git stash
+            - git merge
+            - git rebase
+            - git worktree
+            - git tag
+            - git cherry-pick
+            - npm test
+            - npm install
+            - npm ci
+            - npm run
+            - pnpm
+            - yarn
+            - pytest
+            - python -m pytest
+            - python
+            - python3
+            - node
+            - uv sync
+            - uv run pytest
+            - uv run ruff
+            - uv pip
+            - ruff
+            - pyrefly
+            - mypy
+            - pre-commit
+            - just
+            - make
+            - tsc
+            - cargo build
+            - cargo test
+            - cargo check
+            - go build
+            - go test
+            - go vet
+            - mkdir
+            - cp
+            - mv
+            - touch
+            - docker compose up
+            - docker compose ps
+            - docker compose logs
+            - docker compose build
+    spawn_bounds:
+      type: function
+      function:
+        path: omnigent.inner.nessie.policies.spawn_bounds
+        arguments:
+          # A council round dispatches every seat in one turn. The chair
+          # occupies one lead seat itself, so a fully expanded 3+3 council
+          # needs 5 co-seat dispatches; 6 leaves one slot of headroom.
+          max_dispatches_per_turn: 6
+          dispatch_tools: [sys_session_send]
