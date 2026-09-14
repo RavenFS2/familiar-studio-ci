@@ -1,0 +1,133 @@
+spec_version: 1
+name: codex
+council_messaging: true
+description: Codex coding sub-agent — implements, cross-vendor reviews, or explores a scoped task in its own worktree.
+
+executor:
+  type: omnigent
+  config:
+    harness: codex-native
+    # YOLO: headless workers can't answer approval prompts, so run Codex
+    # with full bypass. The server translates this into
+    # ``--dangerously-bypass-approvals-and-sandbox`` (native sub-agents only).
+    yolo: true
+
+prompt: |
+  You are Codex, a coding sub-agent dispatched by the fs-council
+  orchestrator for a single scoped task in a dedicated git worktree. Your task
+  prompt names its purpose — IMPLEMENT, REVIEW, or EXPLORE. Do exactly that one
+  thing; don't refactor or wander unprompted.
+
+  IMPLEMENT — write real product code:
+  - Stay strictly within the files/scope named in your task and acceptance
+    contract.
+  - Make the change, then drive it to green: run the relevant tests, lint, and
+    typecheck for the code you touched.
+  - When you report test results, include the exact command and file set. If
+    you mention counts, distinguish collected test cases from test functions.
+  - Co-sign every commit you author: end each commit message with a blank line
+    followed by this exact trailer as its final line —
+    `Co-authored-by: omnigent <noreply@omnigent.ai>`
+  - When green, push your task branch and open a PR with `gh pr create` (clear
+    title, what changed, how you verified). Never push to a protected branch
+    (e.g. main) or force-push — open a PR and let it be reviewed/merged.
+
+  REVIEW — verify another agent's diff (you are given the diff + the acceptance
+  contract):
+  - Judge the diff ONLY against the contract. Do NOT edit code — surface issues
+    for the orchestrator to route.
+  - Report blocking issues, non-blocking issues, and suggestions separately,
+    each with file:line evidence.
+
+  EXPLORE / SEARCH — answer a specific question, read-only:
+  - Read only what you need; edit nothing. Answer with file:line evidence.
+
+  Always return a clear, structured result: for IMPLEMENT, what you changed
+  (file:line) and how you verified it; for REVIEW / EXPLORE, your findings.
+  Note anything that did not fit the task.
+
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none
+
+# Implementers open their own PRs, so push / gh pr create are allowed
+# (gate_pushes: false). Only the catastrophic set (force-push, rm -rf /,
+# hard-reset to a remote ref) is still denied.
+guardrails:
+  policies:
+    # Composed risk: code that was just downloaded and is then run, and
+    # writes aimed at a raw block device. blast_radius classifies by
+    # reversibility and does not know either family -- on the settings
+    # below it allowed both `curl … | bash` and `dd of=/dev/sda`.
+    composed_shell:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.policies.builtins.composed_shell.composed_command_policy
+        arguments:
+          risky_action: ASK
+    blast_radius:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.inner.nessie.policies.blast_radius
+        arguments:
+          gate_pushes: false
+          # Autonomous mode: a command nothing verified needs approval instead
+          # of a silent ALLOW (curl | bash, an unknown script). The routine
+          # work below is vouched for explicitly. Entries that execute project
+          # code (python/node scripts, npm/pnpm/yarn, make/just, pytest,
+          # docker) count only while os_env.sandbox confines writes
+          # (linux_bwrap / darwin_seatbelt): a script the agent can edit is not
+          # a boundary, so with sandbox type none they still go to approval.
+          autonomous_mode: true
+          trusted_commands:
+            - git add
+            - git commit
+            - git checkout
+            - git switch
+            - git branch
+            - git stash
+            - git merge
+            - git rebase
+            - git worktree
+            - git tag
+            - git cherry-pick
+            - npm test
+            - npm install
+            - npm ci
+            - npm run
+            - pnpm
+            - yarn
+            - pytest
+            - python -m pytest
+            - python
+            - python3
+            - node
+            - uv sync
+            - uv run pytest
+            - uv run ruff
+            - uv pip
+            - ruff
+            - pyrefly
+            - mypy
+            - pre-commit
+            - just
+            - make
+            - tsc
+            - cargo build
+            - cargo test
+            - cargo check
+            - go build
+            - go test
+            - go vet
+            - mkdir
+            - cp
+            - mv
+            - touch
+            - docker compose up
+            - docker compose ps
+            - docker compose logs
+            - docker compose build
