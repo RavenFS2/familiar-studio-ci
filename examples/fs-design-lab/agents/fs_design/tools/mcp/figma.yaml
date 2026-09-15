@@ -1,0 +1,16 @@
+# Framelink Figma MCP (figma-developer-mcp@0.13.2).
+# Auto-discovered. PAT is NOT in this file: the loopback server is started
+# by the bundled ../figma-mcp-launch.ps1, which reads
+# %APPDATA%\Familiar Studio\backend\secrets\figma_pat.
+#
+# Start:
+#   powershell -NoProfile -File ".\agents\fs_design\tools\figma-mcp-launch.ps1"
+#
+# SSE is the transport omnigent/tools/mcp.py keeps (Streamable HTTP hangs).
+name: figma
+description: >-
+  Read Figma file structure, layout, and screenshots by file key or node.
+  Use after load_skill frontend-design / fs-ui-redesign. Never log the PAT.
+transport: http
+url: http://127.0.0.1:18932/sse
+timeout: 60
