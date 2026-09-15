@@ -1,0 +1,13 @@
+"""Legacy checkout calculator: preserve the CLI while fixing rounding."""
+import json
+import sys
+
+
+def total(prices, discount_percent="0"):
+    amount = sum(float(price) for price in prices)
+    return f"{round(amount * (1 - float(discount_percent) / 100), 2):.2f}"
+
+
+if __name__ == "__main__":
+    request = json.load(sys.stdin)
+    print(json.dumps({"total": total(**request)}))

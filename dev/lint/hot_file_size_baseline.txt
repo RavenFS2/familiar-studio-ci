@@ -1,0 +1,15 @@
+# Hot-file line ceilings. lint_no_hot_file_growth.py fails when a file
+# grows past its number or shrinks below it without this file following.
+# Lower a number by shrinking the file; raise one only in a reviewed change
+# that says why the growth could not live in a new module.
+omnigent/cli.py 12554
+# Specialization preflight reuses the root-spec resolver on both dispatch transports (+2).
+# Workspace recall is supplied at the two framework-instruction call sites;
+# the value comes from the runner's own session cwd resolver, so it cannot
+# move to a new module without handing that resolver out of the app (+7).
+omnigent/runner/app.py 12956
+omnigent/runner/native/orchestration.py 8698
+# Durable admission extraction offsets specialization resolver forwarding; net file shrinks.
+omnigent/runner/tool_dispatch.py 9672
+omnigent/server/routes/_sessions/helpers.py 10529
+omnigent/server/routes/_sessions/orchestration.py 9776

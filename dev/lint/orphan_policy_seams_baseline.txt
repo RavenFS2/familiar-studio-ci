@@ -1,0 +1,9 @@
+# Policy observation seams that exist and are not reached.
+#
+# One "relative/path.py::qualname" per line, with the reason after a "#".
+# A line here is a record of known debt, not an exemption in principle:
+# lint_no_orphan_policy_seams.py fails if an entry stops being an orphan,
+# so the list cannot outlive the hole it describes.
+#
+# Adding a line requires saying what the unreachable seam would have
+# enforced. "Not used yet" is not a reason; it is the defect restated.

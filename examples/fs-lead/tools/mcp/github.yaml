@@ -1,0 +1,24 @@
+# Official GitHub MCP Server for bounded, read-only coordinator inspection.
+# The credential value is resolved from the operator environment at agent
+# registration/runtime and is never stored in this bundle.
+name: github
+transport: stdio
+command: docker
+args:
+  - run
+  - -i
+  - --rm
+  - -e
+  - GITHUB_PERSONAL_ACCESS_TOKEN
+  - -e
+  - GITHUB_TOOLSETS
+  - -e
+  - GITHUB_READ_ONLY
+  - -e
+  - GITHUB_LOCKDOWN_MODE
+  - ghcr.io/github/github-mcp-server:v1.12.1
+env:
+  GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_PERSONAL_ACCESS_TOKEN}
+  GITHUB_TOOLSETS: context,repos,issues,pull_requests,actions
+  GITHUB_READ_ONLY: "1"
+  GITHUB_LOCKDOWN_MODE: "1"
