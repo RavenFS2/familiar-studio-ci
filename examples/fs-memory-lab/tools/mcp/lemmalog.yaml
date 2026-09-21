@@ -1,0 +1,19 @@
+# lemmalog как MCP-сервер по stdio (12 инструментов `lemmalog_*`).
+#
+# `command` — бинарник, собранный из отдельного чекаута (НЕ из этого
+# дерева, чтобы сторонний Rust-код не попадал в продуктовый репозиторий):
+#   cargo build --release --features mcp
+# Путь и порядок сборки — README.md этого бандла.
+#
+# Ключа `sandbox` здесь нет намеренно: он удалён из схемы (шаг 7 миграции
+# harness-контракта) — прежний дефолт srt-wrap запрещал исходящую сеть и
+# ломал любой полезный MCP. Парсер падает с явной ошибкой, если ключ вернуть.
+name: lemmalog
+transport: stdio
+command: /home/user/fs-integration-lemmalog/target/release/lemmalog-mcp
+env:
+  # Без этой переменной движок работает только в памяти процесса и
+  # `lemmalog_save` отвечает «LEMMALOG_MCP_PATH not set» — то есть память
+  # не переживёт ни перезапуск сервера, ни конец сессии, что убивает весь
+  # смысл интеграции.
+  LEMMALOG_MCP_PATH: /home/user/.familiar-studio/lemmalog/fs-memory-lab.snapshot

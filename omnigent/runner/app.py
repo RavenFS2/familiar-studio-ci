@@ -1,0 +1,12956 @@
+"""Runner FastAPI app — spawns harness subprocesses and dispatches to them.
+
+Per ``designs/RUNNER.md`` §1, the runner owns harness subprocesses.
+It resolves the harness type + spawn-env from the agent spec (either
+via a spec_resolver callback for in-process use, or via
+GET /v1/agents/{id}/contents for out-of-process use).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+import functools
+import itertools
+import json
+import logging
+import mimetypes
+import os
+import re
+import tempfile
+import time
+import urllib.parse
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, cast, overload
+
+if TYPE_CHECKING:
+    # Type-only import: the runner keeps codex deps out of its runtime import
+    # graph (they are imported lazily inside the codex-native helpers).
+    from omnigent.claude_native import ClaudeNativeUcodeConfig
+    from omnigent.claude_native_bridge import ClaudeNativeToolRelay
+    from omnigent.codex_native_bridge import CodexNativeBridgeState
+    from omnigent.llms.client import Client as LLMClient
+    from omnigent.runner.mcp_manager import RunnerMcpManager
+    from omnigent.runner.policy import PolicyVerdict
+    from omnigent.terminals.registry import TerminalListEntry, TerminalRegistry
+
+import click
+import httpcore
+import httpx
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.debug_logging import runner_primary_session_id
+from omnigent.entities.session_resources import (
+    DEFAULT_ENVIRONMENT_ID,
+    SessionResourceView,
+    resolve_terminal_entry_by_resource_id,
+    session_resource_view_to_dict,
+    terminal_resource_id,
+)
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harness_aliases import (
+    canonicalize_harness,
+    is_native_harness,
+    native_terminal_name,
+)
+from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
+from omnigent.harness_capabilities import InstructionDelivery
+from omnigent.harness_plugins import (
+    harness_capabilities,
+    load_object,
+    model_env_keys,
+    spawn_env_builders,
+)
+from omnigent.inner.native_attachments import has_unresolved_file_id, resolve_file_id_block
+from omnigent.json_types import JsonObject as _JsonObject
+from omnigent.llms.summarize import (
+    build_summarization_input,
+    build_summarization_prompt,
+    extract_summary_text,
+)
+from omnigent.native_coding_agents import (
+    native_coding_agent_for_harness,
+    native_coding_agent_for_terminal_name,
+)
+from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.process_logging import process_log_reference
+from omnigent.runner import native as _native
+from omnigent.runner import pending_approvals
+from omnigent.runner.background_titles import (
+    BackgroundTitleContext,
+    BackgroundTitleHarnessError,
+    generator_spec_for_harness,
+)
+from omnigent.runner.background_titles import (
+    generate_background_title as run_background_title,
+)
+from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
+from omnigent.runner.codex.goal import CodexGoalRunner
+from omnigent.runner.launch_failure import (
+    PROVIDER_LIMIT_CODE,
+    FailureDiagnosis,
+    classify_provider_limit,
+    classify_terminal_failure,
+    seconds_until_reset,
+)
+from omnigent.runner.native import (
+    _AUTO_OPENCODE_SERVERS,
+    _COST_POPUP_REPOP_TASKS,
+    _REPL_TERMINAL_NAME,
+    _REPL_TERMINAL_SESSION_KEY,
+    NativeLaunchContext,
+    PreLaunchResult,
+    ResolvedSpec,
+    _antigravity_native_terminal_arrives_via_transfer,
+    _auto_create_opencode_terminal,
+    _auto_create_qwen_terminal,
+    _auto_create_repl_terminal,
+    _cancel_auto_forwarder_task,
+    _claude_native_bridge_id_for_session,
+    _claude_native_bridge_id_with_optional_labels,
+    _claude_native_session_wants_rebuild,
+    _claude_native_terminal_arrives_via_transfer,
+    _codex_ensure_response_with_policy_notice,
+    _codex_native_model_from_spec,
+    _codex_native_terminal_arrives_via_transfer,
+    _codex_session_needs_runner_terminal,
+    _CodexNativeModelOptionsNotReady,
+    _delete_native_bridge_dirs,
+    _ensure_native_terminal,
+    _ensure_orchestrator_skills_in_bundle,
+    _forward_harness_response,
+    _is_runner_owned_antigravity_terminal,
+    _is_runner_owned_codex_terminal,
+    _is_spec_local_native_python_tool,
+    _launch_native_terminal,
+    _log_terminal_lookup_miss,
+    _publish_terminal_pending,
+    _publish_tmux_target_for_bridge,
+    _required_runner_env,
+    _resolve_native_spawn_env,
+    _resolve_opencode_compact_model,
+    _resolved_spec_workdir,
+    _resolved_workdir_for_spec,
+    _rewrap_like,
+    _session_labels_for_runner_spawn,
+    _session_payload_for_host_spawn_check,
+    _unwrap_resolved_spec,
+)
+from omnigent.runner.native import orchestration as _native_runtime
+from omnigent.runner.native.interrupt import NativeInterruptRunner
+from omnigent.runner.provider_limit_state import (
+    PendingLimitWait,
+    clear_pending_wait,
+    load_pending_waits,
+    record_pending_wait,
+)
+from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+from omnigent.runner.resource_registry import (
+    CLAUDE_NATIVE_TERMINAL_ROLE,
+    OMNIGENT_REPL_TERMINAL_ROLE,
+    QWEN_NATIVE_TERMINAL_ROLE,
+    SessionResourceRegistry,
+    TerminalExitEvent,
+    TerminalLifecycle,
+)
+from omnigent.runner.session_init_protocol import (
+    RunnerSessionInitEnvelope,
+    parse_runner_session_init_envelope,
+)
+from omnigent.runner.subagent_routing import (
+    PLAIN_SESSION,
+    SessionRoutingClass,
+    forget_session_routing_class,
+    remember_session_routing_class,
+    routing_class_from_snapshot,
+    session_routing_class,
+)
+from omnigent.runtime.capability_activation import (
+    AutonomousLifecycleState,
+    is_framework_capability_tool_name,
+    is_lifecycle_mutation_tool,
+)
+from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
+from omnigent.runtime.prompt import (
+    build_instructions,
+    build_instructions_nullable,
+    raw_author_instructions,
+)
+from omnigent.runtime.solo_verification import SoloVerificationState
+from omnigent.server.schemas import (
+    BackgroundSessionTitleRequest,
+    BackgroundSessionTitleResponse,
+)
+from omnigent.spec.skill_sources import SkillSourceContext, resolve_harness_skills
+from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
+from omnigent.terminals.control_bridge import bridge_tmux_control_to_websocket
+from omnigent.terminals.ws_common import WS_CLOSE_TERMINAL_NOT_FOUND
+from omnigent.tools.builtins.load_skill import (
+    find_skill_by_name,
+    format_skill_meta_text,
+)
+
+_logger = logging.getLogger(__name__)
+
+# Claude-native session model listing: how long one request waits inline for
+# the probe before answering 503-pending, and how long the probe may stay
+# pending before the configured rows are served instead. Module-level so
+# tests can patch the pacing.
+_CLAUDE_MODEL_OPTIONS_INLINE_WAIT_S = 2.5
+
+# Claude-native model switch confirmation: how long to watch the pane's
+# statusLine snapshot for the switched model after typing ``/model``, and how
+# often to re-read it. Module-level so tests can patch the pacing.
+_CLAUDE_MODEL_CONFIRM_TIMEOUT_S = 10.0
+_CLAUDE_MODEL_CONFIRM_POLL_S = 0.25
+
+# How long the detached watcher keeps answering a /model confirm dialog that
+# pops after the active turn settles (a mid-turn switch queues in the
+# composer), and how often it looks. Long turns are common; the watch is
+# cheap (one tmux capture per poll) and never types blind.
+_CLAUDE_MODEL_LATE_DIALOG_BUDGET_S = 1200.0
+_CLAUDE_MODEL_LATE_DIALOG_POLL_S = 2.0
+
+
+def _warn_unresolved_sub_agent(session_id: str | None, sub_agent_name: str) -> None:
+    """
+    Log that a sub-agent name did not resolve to a declared child spec.
+
+    Every spec-swap site is guarded by ``if sub_spec is not None`` with no
+    ``else`` and falls back to the already-resolved PARENT spec — so a
+    renamed/removed sub-agent or stale session metadata silently boots the
+    child as a parent clone (parent prompt, tools, harness, workdir). The
+    create route now rejects an undeclared name up front, but stale rows
+    and post-create bundle edits can still reach these sites; a loud log
+    makes the fallback diagnosable instead of invisible.
+
+    :param session_id: The session whose turn is resolving the spec.
+    :param sub_agent_name: The name that failed to resolve in the parent
+        spec tree.
+    """
+    _logger.warning(
+        "Sub-agent %r for session %s did not resolve in the parent spec; "
+        "falling back to the parent spec (child runs with the parent's "
+        "prompt, tools and harness). Likely a renamed/removed sub-agent or "
+        "stale session metadata.",
+        sub_agent_name,
+        session_id,
+    )
+
+
+def __getattr__(name: str) -> object:
+    """Preserve private native-helper imports during the package move."""
+    return cast(object, getattr(_native, name))
+
+
+class _NativeBuilderCall(Protocol):
+    async def __call__(self, *args: object, **kwargs: object) -> object: ...
+
+
+def _native_builder(name: str) -> _NativeBuilderCall:
+    async def _call(*args: object, **kwargs: object) -> object:
+        overrides: list[tuple[str, object]] = []
+        for dependency in _native.__all__:
+            if not dependency.startswith("_auto_create_") and dependency in globals():
+                app_value = globals()[dependency]
+                runtime_value = getattr(_native_runtime, dependency)
+                if app_value is not runtime_value:
+                    overrides.append((dependency, runtime_value))
+                    setattr(_native_runtime, dependency, app_value)
+        try:
+            builder = cast(_NativeBuilderCall, getattr(_native_runtime, name))
+            return await builder(*args, **kwargs)
+        finally:
+            for dependency, runtime_value in reversed(overrides):
+                setattr(_native_runtime, dependency, runtime_value)
+
+    return _call
+
+
+for _builder_name in (
+    "_auto_create_antigravity_terminal",
+    "_auto_create_claude_terminal",
+    "_auto_create_codex_terminal",
+    "_auto_create_cursor_terminal",
+    "_auto_create_goose_terminal",
+    "_auto_create_hermes_terminal",
+    "_auto_create_kimi_terminal",
+    "_auto_create_kiro_terminal",
+    "_auto_create_opencode_terminal",
+    "_auto_create_pi_terminal",
+    "_auto_create_qwen_terminal",
+    "_auto_create_repl_terminal",
+):
+    globals()[_builder_name] = _native_builder(_builder_name)
+
+
+# Servers before 0.3.0 cannot serialize the runner's "waiting" status.
+# Unknown versions also downgrade to "running" so old servers never return 500.
+_WAITING_STATUS_MIN_SERVER_VERSION = "0.3.0"
+# Cached server version from the /api/version probe; ``None`` until a probe
+# succeeds. A failed probe stays ``None`` and is retried on the next
+# session-create — the GET is cheap and self-heals a transient failure.
+_server_version: str | None = None
+
+
+def _version_supports_waiting_status(server_version: str) -> bool:
+    """
+    Whether *server_version* can serialize ``session.status: "waiting"``.
+
+    :param server_version: The server's reported version, e.g. ``"0.2.0"`` or
+        ``"0.3.0.dev0"``.
+    :returns: ``True`` iff the server's PEP 440 release tuple is ``>= 0.3.0``
+        (the release that added "waiting" to the session-status model).
+    """
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        return (
+            Version(server_version).release >= Version(_WAITING_STATUS_MIN_SERVER_VERSION).release
+        )
+    except InvalidVersion:
+        _logger.warning(
+            "server version %r is not PEP 440; treating waiting status support as unknown",
+            server_version,
+            extra={"session_id": runner_primary_session_id()},
+        )
+        return False
+
+
+async def _get_server_version(server_client: httpx.AsyncClient) -> str | None:
+    """
+    Resolve the server's version via a one-time ``GET /api/version`` probe.
+
+    Memoized once it succeeds: later calls return the cached version. A failed
+    probe returns ``None`` and is retried on the next call, so callers fail safe
+    (treat an unknown version as not supporting newer behavior).
+
+    :param server_client: The runner's httpx client pointed at the server.
+    :returns: The server's reported version (e.g. ``"0.2.0"``), or ``None`` when
+        the probe has not yet succeeded.
+    """
+    global _server_version
+    if _server_version is not None:
+        return _server_version
+    try:
+        resp = await server_client.get("/api/version")
+        resp.raise_for_status()
+        _server_version = resp.json()["version"]
+        _logger.info(
+            "resolved server version: %s",
+            _server_version,
+            extra={"session_id": runner_primary_session_id()},
+        )
+    except Exception as exc:  # noqa: BLE001 — degrade gracefully; never 500 an old server
+        _logger.warning(
+            "could not probe server /api/version (%s); treating as unknown",
+            exc,
+            extra={"session_id": runner_primary_session_id()},
+        )
+    return _server_version
+
+
+def _client_safe_error_detail(exc: BaseException, *, context: str) -> str:
+    """
+    Log *exc* in full and return a generic detail string safe for clients.
+
+    Raw exception text (``str(exc)``) can embed absolute paths, internal
+    hostnames, PIDs, and other server-side state. The runner is reached via
+    the AP server proxy and its error bodies are relayed to the caller, so
+    the cause is logged here for operators while the HTTP response carries
+    only this fixed string. The structured ``error`` code that accompanies
+    the detail already names the failure category for the caller.
+
+    The runner's own log path is named so the reader can go read the cause
+    instead of hunting for it; it is home-relative (``~/…``) so it points
+    somewhere without leaking the account name.
+
+    :param exc: The caught exception, e.g. a ``RuntimeError`` from a harness
+        spawn or an ``InvalidPath`` from path validation.
+    :param context: Short operator-facing label for the failing operation,
+        e.g. ``"harness spawn"``. Appears only in the server log.
+    :returns: A non-sensitive string safe to return to clients, e.g.
+        ``"Request failed on the runner; see the runner log for details:
+        ~/.omnigent/logs/runner/runner-conv_ab12.log"``.
+    """
+    _logger.warning(
+        "%s failed: %s",
+        context,
+        exc,
+        exc_info=exc,
+        extra={"session_id": runner_primary_session_id()},
+    )
+    log_reference = process_log_reference("runner")
+    return f"Request failed on the runner; see the runner log for details: {log_reference}"
+
+
+_SpecEntry: TypeAlias = AgentSpec | ResolvedSpec
+SpecResolver: TypeAlias = Callable[[str, str | None], Awaitable[_SpecEntry | None]]
+_ResourceType: TypeAlias = Literal["environment", "terminal", "file"]
+
+
+@overload
+def _unwrap_spec_entry(entry: None) -> None: ...
+
+
+@overload
+def _unwrap_spec_entry(entry: _SpecEntry) -> AgentSpec: ...
+
+
+def _unwrap_spec_entry(entry: _SpecEntry | None) -> AgentSpec | None:
+    """Return the agent spec from a runner app cache entry."""
+    return entry.spec if isinstance(entry, ResolvedSpec) else entry
+
+
+_NO_BODY_STATUS_CODES = {204, 304}
+_SUBAGENT_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+_SUBAGENT_DELIVERY_DELIVERED = "delivered"
+_SUBAGENT_DELIVERY_ALREADY_DELIVERED = "already_delivered"
+_SUBAGENT_DELIVERY_UNTRACKED = "untracked"
+_SUBAGENT_DELIVERY_MISSING_WORK_ENTRY = "missing_work_entry"
+_SUBAGENT_DELIVERY_MISSING_PARENT_INBOX = "missing_parent_inbox"
+# Read budget for runner→server POSTs that can PARK behind a human-approval
+# ASK gate: policy evaluation (``_evaluate_policy_via_omnigent``) and sub-agent
+# wake-notice delivery (``_deliver_subagent_wake_post``). Both are gated at the
+# recipient's REQUEST/LLM/TOOL phase, which can hold for the deciding policy's
+# ``ask_timeout`` (default one day). Held at one day (86400s) — matching that
+# default — so the POST WAITS for the real verdict instead of severing the
+# parked gate at a short read timeout. A 30s cut previously fail-closed to DENY
+# (and the wake POST retried into duplicate approval cards). Fast connect (30s)
+# so an unreachable server still fails out promptly into the caller's
+# fail-open/retry path. Guarded by tests/test_ask_timeout_infinite.py.
+_ASK_GATE_DELIVERY_READ_TIMEOUT_S: float = 86400.0
+_ASK_GATE_DELIVERY_TIMEOUT = httpx.Timeout(_ASK_GATE_DELIVERY_READ_TIMEOUT_S, connect=30.0)
+
+# Transport errors that mean the harness channel is dead (subprocess killed,
+# connection reset, timeout). A dead channel can never resolve the harness's
+# parked policy future, so we signal recovery instead of log-and-swallow.
+_DEAD_HARNESS_CHANNEL_ERRORS: tuple[type[BaseException], ...] = (
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.StreamClosed,
+    httpx.ConnectError,
+    httpx.TimeoutException,
+    httpcore.ReadError,
+    httpcore.ConnectError,
+    httpcore.TimeoutException,
+)
+
+# Not in the retryable-harness-error allowlist — desync is terminal, not transient.
+_RUNNER_TURN_CONTEXT_DESYNC_CODE = "runner_turn_context_desync"
+# Bounded retry budget for the sub-agent wake POST. The wake is the sole
+# delivery signal for the last child of a fan-out, and Omnigent routinely
+# returns a transient 503 RUNNER_UNAVAILABLE while the parent's runner tunnel
+# is reconnecting, so a single attempt can strand the parent silently.
+_WAKE_POST_MAX_ATTEMPTS = 3
+_WAKE_POST_RETRY_BASE_DELAY_S = 0.5
+_WAKE_POST_RETRY_MAX_DELAY_S = 4.0
+# Delays before each stranded-wake re-attempt round after a tunnel reconnect.
+# The reconnect callback fires BEFORE the new tunnel connection is established,
+# and the server 503s an injected parent event while the parent's runner is
+# still offline — so pace the rounds to outlast a slow handshake instead of
+# spending the bounded per-POST retries against a not-yet-open tunnel. The
+# final long round covers a server that is reachable but slow to become ready;
+# rounds cost nothing once no parent is stranded (the loop exits early).
+_STRANDED_WAKE_RETRY_DELAYS_S = (2.0, 5.0, 10.0, 30.0)
+# 4xx statuses that are transient and worth retrying (mirrors the forwarder's
+# classification): everything else in 4xx is a permanent client-side rejection.
+_WAKE_POST_TRANSIENT_4XX = frozenset({408, 409, 425, 429})
+
+# Cadence for ``session.heartbeat`` keepalive events on the runner's
+# ``GET /v1/sessions/{id}/stream`` endpoint. Between turns the event
+# queue is idle — without periodic bytes, an intermediate proxy (e.g.
+# the Databricks Apps ingress) can drop the long-lived HTTP connection.
+# Matches the AP-side ``_SESSION_STREAM_HEARTBEAT_INTERVAL_S``.
+_SESSION_STREAM_HEARTBEAT_S = 15.0
+
+# Lazy singleton LLM client for the runner process. Created on first use so
+# the runner does not import llms at startup (imports are expensive and the
+# /v1/summarize endpoint is optional). The concrete type is imported only
+# during type checking to keep the runtime import graph lazy.
+_runner_llm_client: LLMClient | None = None
+
+
+def _get_runner_llm_client() -> LLMClient:
+    """Return the runner-process LLM client, creating it on first use.
+
+    The client is constructed from the runner process's environment
+    variables, which include the Databricks credentials set up by the
+    runner entry point. This is intentionally separate from the AP
+    server's ``_get_llm_client()`` — the runner may have different
+    (or more) credentials than the Omnigent server.
+
+    :returns: A ``llms.Client`` instance bound to this runner process.
+    """
+    global _runner_llm_client
+    if _runner_llm_client is None:
+        from omnigent.llms import Client as LLMClient
+
+        _runner_llm_client = LLMClient()
+    return _runner_llm_client
+
+
+# Marker the runner stamps on action_required SSE events it intends
+# to dispatch locally. See designs/RUNNER_MCP.md §Explicit dispatch
+# marker.
+_RUNNER_DISPATCHED_FIELD = "omnigent_runner_dispatched"
+
+
+def _encode_sse_event(event: Mapping[str, object]) -> bytes:
+    """Re-encode an SSE event as a single ``data:`` frame."""
+    import json as _json
+
+    return f"data: {_json.dumps(event)}\n\n".encode()
+
+
+async def _evaluate_policy_via_omnigent(
+    *,
+    server_client: httpx.AsyncClient,
+    harness_client: httpx.AsyncClient,
+    conversation_id: str,
+    evaluation_id: str,
+    phase: str,
+    data: dict[str, Any],
+    on_delivery_failure: Callable[[str], Awaitable[None]] | None = None,
+    request_data: dict[str, Any] | None = None,
+    lifecycle_denial: Mapping[str, str] | None = None,
+    on_verdict: Callable[[str], None] | None = None,
+) -> None:
+    """
+    Proxy a policy evaluation request from the harness to the Omnigent server.
+
+    Called by the runner's ``proxy_stream`` when it intercepts a
+    ``policy_evaluation.requested`` SSE event from the harness. Posts
+    the evaluation request to the Omnigent server's
+    ``POST /sessions/{id}/policies/evaluate`` endpoint, then delivers
+    the verdict back to the harness as a ``policy_verdict`` inbound
+    event.
+
+    On failure (AP unreachable, non-200, malformed response) the default
+    verdict is phase-aware:
+
+    - ``PHASE_LLM_REQUEST`` / ``PHASE_LLM_RESPONSE`` fail OPEN
+      (``POLICY_ACTION_ALLOW``) so a transient Omnigent outage does not
+      hang the turn — these gates are advisory.
+    - ``PHASE_TOOL_CALL`` fails CLOSED (``POLICY_ACTION_DENY``). For
+      connector-native MCP tools the harness ``can_use_tool`` callback
+      (which consumes this verdict) is the *only* enforcement point — the
+      call is never re-checked server-side — so a policy that cannot be
+      evaluated must not let the tool through.
+    - ``PHASE_TOOL_RESULT`` fails OPEN: by the result phase the tool has
+      already executed, so denying would only block an already-incurred
+      side effect.
+
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :param harness_client: HTTP client pointed at the harness subprocess.
+    :param conversation_id: Session/conversation identifier,
+        e.g. ``"conv_abc123"``.
+    :param evaluation_id: Unique correlation id from the harness,
+        e.g. ``"poleval_abc123"``.
+    :param phase: Proto-style phase string, e.g.
+        ``"PHASE_LLM_REQUEST"``.
+    :param data: Event data dict for the policy engine.
+    :param on_delivery_failure: Called with *conversation_id* when the verdict
+        cannot be delivered after retry; wired by callers to cancel the wedged turn.
+    :param request_data: The originating tool call for ``PHASE_TOOL_RESULT``
+        (``{"name": ..., "tool": ..., "args": ...}``). The server rejects a
+        result-phase event with no name source, and the phase fails open, so
+        without it every result policy is silently skipped.
+    :param lifecycle_denial: Framework refusal that must short-circuit the
+        softer configured policy and be delivered as a DENY verdict.
+    :param on_verdict: Optional observer called with the final proto action.
+    """
+    # Default verdict on error / non-200 / timeout. Phase-aware: TOOL_CALL
+    # fails CLOSED (this round-trip is the authoritative gate for
+    # connector-native tools), while advisory LLM phases and TOOL_RESULT
+    # (the tool already ran) fail OPEN so a transient outage never hangs
+    # the turn.
+    _fail_closed = phase in FAIL_CLOSED_PHASES
+    _default_action = "POLICY_ACTION_DENY" if _fail_closed else "POLICY_ACTION_ALLOW"
+    verdict_action = _default_action
+    verdict_reason: str | None = (
+        f"Omnigent policy evaluation unavailable; failing closed for {phase}."
+        if _fail_closed
+        else None
+    )
+    verdict_data: _JsonObject | None = None
+
+    if lifecycle_denial is not None:
+        verdict_action = "POLICY_ACTION_DENY"
+        verdict_reason = lifecycle_denial.get("message") or lifecycle_denial.get("error")
+    else:
+        try:
+            _policy_event: dict[str, Any] = {"type": phase, "data": data}
+            if request_data is not None:
+                _policy_event["request_data"] = request_data
+            ap_resp = await server_client.post(
+                f"/v1/sessions/{conversation_id}/policies/evaluate",
+                json={"event": _policy_event},
+                # A TOOL_CALL/LLM_REQUEST/REQUEST ASK parks server-side in
+                # ``_hold_native_ask_gate`` until a human resolves it (up to the
+                # deciding policy's ``ask_timeout``, default one day). A 30s read
+                # budget here severed that long-poll after 30s — the server saw an
+                # UPSTREAM DISCONNECT and failed the gate closed (DENY), so the
+                # main (claude-sdk) agent's approval card auto-resolved while
+                # native sub-agents (whose hooks already wait the full day) parked
+                # correctly. Hold the read budget at one day to match the native
+                # hooks' ``_EVALUATE_POLICY_TIMEOUT_S``; the server's ``ask_timeout``
+                # remains the single real cap. Fast connect so an unreachable
+                # server still fails out promptly into the fail-open path below.
+                timeout=_ASK_GATE_DELIVERY_TIMEOUT,
+            )
+            if ap_resp.status_code == 200:
+                result = ap_resp.json()
+                # A well-formed 200 carries "result"; a malformed body that
+                # omits it falls back to _default_action — i.e. DENY on a
+                # tool-call phase. That's deliberate: a 200 we can't read is
+                # an unevaluable verdict, which fails closed like any other.
+                verdict_action = result.get("result", _default_action)
+                verdict_reason = result.get("reason")
+                verdict_data = result.get("data")
+            else:
+                _logger.warning(
+                    "AP policy evaluate returned %d for %s; defaulting to %s",
+                    ap_resp.status_code,
+                    evaluation_id,
+                    _default_action,
+                    extra={"session_id": conversation_id},
+                )
+        except Exception:
+            _logger.warning(
+                "AP policy evaluate failed for %s; defaulting to %s",
+                evaluation_id,
+                _default_action,
+                exc_info=True,
+                extra={"session_id": conversation_id},
+            )
+
+    if on_verdict is not None:
+        on_verdict(str(verdict_action))
+
+    # Post the verdict back to the harness as a policy_verdict event.
+    verdict_body: dict[str, Any] = {
+        "type": "policy_verdict",
+        "evaluation_id": evaluation_id,
+        "action": verdict_action,
+    }
+    if verdict_reason is not None:
+        verdict_body["reason"] = verdict_reason
+    if verdict_data is not None:
+        verdict_body["data"] = verdict_data
+
+    # Retry once on dead-channel / timeout / non-2xx; any unacknowledged verdict
+    # eventually calls on_delivery_failure to cancel the wedged turn.
+    for _attempt in range(2):
+        try:
+            resp = await harness_client.post(
+                f"/v1/sessions/{conversation_id}/events",
+                json=verdict_body,
+                timeout=30.0,
+            )
+        except _DEAD_HARNESS_CHANNEL_ERRORS as exc:
+            _logger.warning(
+                "Policy verdict %s delivery hit a dead harness channel (attempt %d/2): %s",
+                evaluation_id,
+                _attempt + 1,
+                exc,
+                extra={"session_id": conversation_id},
+            )
+            continue
+        except Exception:
+            _logger.warning(
+                "Failed to deliver policy verdict %s to harness (unexpected error)",
+                evaluation_id,
+                exc_info=True,
+                extra={"session_id": conversation_id},
+            )
+            break
+        if 200 <= resp.status_code < 300:
+            return
+        _logger.warning(
+            "Policy verdict %s delivery got HTTP %d — harness did not accept it (attempt %d/2)",
+            evaluation_id,
+            resp.status_code,
+            _attempt + 1,
+            extra={"session_id": conversation_id},
+        )
+
+    _logger.error(
+        "Policy verdict %s delivery unacknowledged (dead channel / timeout / "
+        "non-2xx / unexpected) after retry; signaling desync for %s",
+        evaluation_id,
+        conversation_id,
+        extra={"session_id": conversation_id},
+    )
+    if on_delivery_failure is not None:
+        await on_delivery_failure(conversation_id)
+
+
+# Bounded wait for a sub-agent's start edge to mint its child session before the
+# completion edge records the outcome. The mint POST carries its own timeout, so
+# this only guards the unexpected case where the start task never resolves.
+_SUBAGENT_MINT_WAIT_S: float = 30.0
+
+
+async def _mint_acp_subagent_child(
+    client: httpx.AsyncClient,
+    *,
+    parent_id: str,
+    child_key: str,
+    title: str,
+    task: str,
+    child_id_future: asyncio.Future[str],
+) -> None:
+    """Mint a child session for a harness-reported sub-agent (the start edge).
+
+    POSTs ``external_acp_subagent_start`` — idempotent on ``child_key``
+    server-side — then seeds the child's transcript with the delegated task as a
+    user message, so opening the row shows what the sub-agent was asked to do
+    instead of an empty chat. Resolves ``child_id_future`` with the child id so
+    the completion edge can address it.
+
+    Deliberately NOT the native ``external_subagent_start`` path: that one stamps
+    a claude-native wrapper label, which makes the UI title the child "Claude
+    Code" regardless of the real harness. The ACP path leaves the wrapper unset so
+    the child inherits its parent's harness identity (e.g. Devin).
+
+    Best-effort: a failure resolves the future with the exception (so the
+    completion edge fails fast rather than hanging) and is logged, never raised
+    into the turn.
+
+    :param client: Omnigent HTTP client for the runner subprocess.
+    :param parent_id: The parent conversation the sub-agent belongs to.
+    :param child_key: Stable sub-agent id; the idempotency + correlation key.
+    :param title: Row label for the child, e.g. ``"mathutils"``.
+    :param task: The delegated instruction, seeded as the child's first message.
+    :param child_id_future: Resolved with the minted child session id.
+    """
+    try:
+        resp = await client.post(
+            f"/v1/sessions/{parent_id}/events",
+            json={
+                "type": "external_acp_subagent_start",
+                "data": {
+                    "subagent_id": child_key,
+                    "title": title or child_key,
+                    "description": task,
+                },
+            },
+        )
+        resp.raise_for_status()
+        payload = resp.json() if resp.content else {}
+        child_id = payload.get("child_session_id") if isinstance(payload, dict) else None
+        if not (isinstance(child_id, str) and child_id):
+            raise ValueError("external_acp_subagent_start returned no child_session_id")
+        if not child_id_future.done():
+            child_id_future.set_result(child_id)
+    except Exception as exc:  # noqa: BLE001 — surfacing a sub-agent must never break the turn
+        _logger.warning("acp sub-agent child mint failed (child_key=%s): %s", child_key, exc)
+        if not child_id_future.done():
+            child_id_future.set_exception(exc)
+        return
+    # Seed the child's chat with its task. Separate from the mint so a transcript
+    # failure still leaves a working row (the panel entry already exists).
+    if task:
+        await _post_acp_subagent_message(
+            client, child_id=child_id, child_key=child_key, role="user", text=task
+        )
+
+
+async def _post_acp_subagent_message(
+    client: httpx.AsyncClient,
+    *,
+    child_id: str,
+    child_key: str,
+    role: str,
+    text: str,
+    agent: str | None = None,
+) -> None:
+    """Append one message to an ACP sub-agent's child transcript.
+
+    Uses the existing ``external_conversation_item`` bridge (the same path the
+    native forwarders use for sub-agent transcripts), so the child conversation
+    renders normally when opened. Best-effort and never raised into the turn.
+
+    :param client: Omnigent HTTP client for the runner subprocess.
+    :param child_id: The child session to append to.
+    :param child_key: Sub-agent id, used for the response id and log context.
+    :param role: ``"user"`` (the delegated task) or ``"assistant"`` (its result).
+    :param text: Message text.
+    :param agent: Author name for an ``"assistant"`` message (ignored for
+        ``"user"``). ``MessageData`` requires a non-empty ``agent`` on assistant
+        messages, so this falls back to *child_key* when unset.
+    """
+    block_type = "input_text" if role == "user" else "output_text"
+    item_data: dict[str, object] = {
+        "role": role,
+        "content": [{"type": block_type, "text": text}],
+    }
+    if role == "assistant":
+        # MessageData rejects an assistant message with no ``agent`` (its
+        # ``check_agent_for_assistant`` validator), so an assistant item that
+        # omits it 400s and the summary silently never lands. Mirror codex's
+        # assistant transcript post, which sets ``agent`` for this exact reason.
+        item_data["agent"] = agent or child_key
+    try:
+        resp = await client.post(
+            f"/v1/sessions/{child_id}/events",
+            json={
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "message",
+                    "item_data": item_data,
+                    "response_id": f"resp_acpsub_{child_key}",
+                },
+            },
+        )
+        resp.raise_for_status()
+    except Exception as exc:  # noqa: BLE001 — transcript is best-effort
+        _logger.warning("acp sub-agent %s message failed (child_key=%s): %s", role, child_key, exc)
+
+
+async def _complete_acp_subagent_child(
+    client: httpx.AsyncClient,
+    *,
+    child_key: str,
+    ok: bool,
+    summary: str,
+    child_id_future: asyncio.Future[str],
+    title: str = "",
+) -> None:
+    """Record a harness-reported sub-agent's outcome on its child session (end edge).
+
+    Waits (bounded) for the start edge to mint the child, then marks the child's
+    status (``idle`` on success, ``failed`` otherwise) with the summary attached
+    as its output. Best-effort: a missing or failed mint is logged and skipped,
+    never raised into the turn.
+
+    :param client: Omnigent HTTP client for the runner subprocess.
+    :param child_key: Stable sub-agent id, matching the start edge.
+    :param ok: Whether the sub-agent reported success.
+    :param summary: The sub-agent's closing summary, attached as the child output.
+    :param child_id_future: Future the start edge resolves with the child id.
+    :param title: The sub-agent's display name, used as the summary message's
+        author; falls back to *child_key* when empty.
+    """
+    from omnigent._native_post_delivery import post_external_session_status
+
+    try:
+        child_id = await asyncio.wait_for(
+            asyncio.shield(child_id_future), timeout=_SUBAGENT_MINT_WAIT_S
+        )
+    except Exception as exc:  # noqa: BLE001 — includes the start edge's own mint failure
+        _logger.warning(
+            "acp sub-agent child unavailable for completion (child_key=%s): %s", child_key, exc
+        )
+        return
+    # The sub-agent's closing summary is the only account of its work the agent
+    # reports, so it goes in the child's transcript, not just the status edge.
+    if summary:
+        await _post_acp_subagent_message(
+            client,
+            child_id=child_id,
+            child_key=child_key,
+            role="assistant",
+            text=summary,
+            agent=title or child_key,
+        )
+    try:
+        await post_external_session_status(
+            client,
+            session_id=child_id,
+            status="idle" if ok else "failed",
+            output=summary or None,
+        )
+    except Exception as exc:  # noqa: BLE001 — a status edge failure must not break the turn
+        _logger.warning(
+            "acp sub-agent completion status failed (child_key=%s): %s", child_key, exc
+        )
+
+
+async def _post_acp_subagent_tool_call(
+    client: httpx.AsyncClient,
+    *,
+    child_key: str,
+    call_id: str,
+    name: str,
+    arguments: str,
+    child_id_future: asyncio.Future[str],
+    title: str = "",
+) -> None:
+    """Append one of a sub-agent's own tool calls to its child transcript.
+
+    Renders as a ``function_call`` card in the child's chat (the same shape the
+    parent uses for an observed tool call), so opening a sub-agent shows the work
+    it did, not just the task and summary. Shares the ``response_id`` the task and
+    summary messages use, so the card groups into the same turn.
+
+    Waits (bounded) for the start edge to mint the child. Best-effort: a missing
+    or failed mint is logged and skipped, never raised into the turn.
+
+    :param client: Omnigent HTTP client for the runner subprocess.
+    :param child_key: Stable sub-agent id, matching the start edge.
+    :param call_id: The tool call's id (the child item's ``call_id``).
+    :param name: Human tool label, e.g. ``"Wrote mathutils.py"``.
+    :param arguments: JSON-encoded arguments string (the tool's raw input).
+    :param child_id_future: Future the start edge resolves with the child id.
+    :param title: The sub-agent's display name, used as the item's author; falls
+        back to *child_key* when empty.
+    """
+    try:
+        child_id = await asyncio.wait_for(
+            asyncio.shield(child_id_future), timeout=_SUBAGENT_MINT_WAIT_S
+        )
+    except Exception as exc:  # noqa: BLE001 — includes the start edge's own mint failure
+        _logger.warning(
+            "acp sub-agent child unavailable for tool call (child_key=%s): %s", child_key, exc
+        )
+        return
+    try:
+        resp = await client.post(
+            f"/v1/sessions/{child_id}/events",
+            json={
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "function_call",
+                    "item_data": {
+                        # FunctionCallData.agent (validated by name, serialized as "model").
+                        "agent": title or child_key,
+                        "name": name,
+                        "arguments": arguments or "{}",
+                        "call_id": call_id,
+                    },
+                    "response_id": f"resp_acpsub_{child_key}",
+                },
+            },
+        )
+        resp.raise_for_status()
+    except Exception as exc:  # noqa: BLE001 — a transcript item must not break the turn
+        _logger.warning("acp sub-agent tool-call item failed (child_key=%s): %s", child_key, exc)
+
+
+def _chain_acp_subagent_post(
+    prev: asyncio.Task[object] | None, coro: Awaitable[None]
+) -> asyncio.Task[object]:
+    """Serialize a child's transcript posts so its items land in stream order.
+
+    The start/tool-call/completion edges for one sub-agent are dispatched as
+    independent tasks; without ordering, the summary could race ahead of a tool
+    card. Each post is chained after the child's previous one (mint → tool calls
+    → summary), and the stream is never blocked because chaining only schedules a
+    task. A failure in *prev* is suppressed so one bad post can't strand the rest.
+
+    :param prev: The child's previous post task, or ``None`` for the first.
+    :param coro: The post coroutine to run after *prev* completes.
+    :returns: The new tail task for this child.
+    """
+
+    async def _run() -> None:
+        if prev is not None:
+            with contextlib.suppress(Exception):
+                await prev
+        await coro
+
+    return asyncio.create_task(_run())
+
+
+def _response_body_preview(resp: object, *, limit: int = 500) -> str:
+    """
+    Return a short response-body preview for diagnostics.
+
+    Some runner tests use lightweight response fakes that expose
+    ``content`` and ``status_code`` but not HTTPX's convenience
+    ``text`` property. Logging should not make those fakes diverge from
+    production behavior.
+
+    :param resp: Response-like object, e.g. ``httpx.Response``.
+    :param limit: Maximum number of characters to include.
+    :returns: Decoded response text preview.
+    """
+    text = getattr(resp, "text", None)
+    if isinstance(text, str):
+        return text[:limit]
+    content = getattr(resp, "content", b"")
+    if isinstance(content, bytes):
+        return content[:limit].decode("utf-8", errors="replace")
+    if isinstance(content, str):
+        return content[:limit]
+    return ""
+
+
+@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
+class _SessionSnapshot:
+    """One ``GET /v1/sessions/{id}`` projected for all runner readers.
+
+    The single source registration, workspace resolution, and spec
+    resolution share instead of each fetching. See
+    :func:`_session_snapshot` for the single-flight loader.
+
+    :param ok: ``True`` only when the fetch returned HTTP 200.
+    :param status_code: The fetch's HTTP status, or ``None`` on a
+        transport error before any response, e.g. ``200`` / ``404``.
+    :param created_at: Server creation time (UNIX seconds), or the
+        runner's wall clock when the fetch failed / omitted it.
+    :param workspace: Server-stored workspace path, or ``None``.
+    :param agent_id: Bound agent id, or ``None`` when not yet bound /
+        the fetch failed, e.g. ``"ag_abc123"``.
+    :param sub_agent_name: For sub-agent sessions, the dispatched
+        sub-agent's name, e.g. ``"claude_code"`` — used to swap the
+        parent spec to the child's sub-spec so the child's harness
+        (e.g. ``claude-native``) is resolved instead of the parent's.
+        ``None`` for top-level sessions. Projected from the server
+        snapshot so the identity survives a runner reconnect / spec-cache
+        eviction (the in-memory ``_session_sub_agent_names`` map does not).
+    :param parent_session_id: For sub-agent sessions, the parent
+        conversation's id, e.g. ``"conv_parent987"``. ``None`` for
+        top-level sessions. Lets ``_ensure_subagent_work_entry`` rebuild a lost
+        work entry when the in-memory map was wiped (reconnect / restart) or
+        never populated (a ``sys_session_create`` child).
+    :param agent_name: Human-readable bound agent name, e.g.
+        ``"cursor-native-ui"``. Used as the sub-agent label when rebuilding a
+        work entry for a child the server did not record a ``sub_agent_name``
+        for. ``None`` when unbound / the fetch failed.
+    """
+
+    ok: bool
+    status_code: int | None
+    created_at: float
+    workspace: str | None
+    agent_id: str | None
+    sub_agent_name: str | None = None
+    parent_session_id: str | None = None
+    agent_name: str | None = None
+
+
+def _session_snapshot_allows_request_agent_fallback(snapshot: _SessionSnapshot) -> bool:
+    """Whether a direct request may supply identity before server registration.
+
+    Only a genuine not-yet-registered session has no authoritative identity:
+    an empty successful snapshot (legacy/test bootstrap) or HTTP 404. Transport
+    failures, server errors, and a bound session whose spec cannot resolve must
+    fail closed instead of accepting request-controlled capabilities.
+    """
+    return snapshot.agent_id is None and (
+        snapshot.status_code == 404 or (snapshot.status_code == 200 and snapshot.ok)
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _CommentRelayBinding:
+    """A running comment relay plus the agent and bridge it was built for.
+
+    A relay advertises the tool surface of one agent spec and writes it into
+    one bridge directory. Recording both lets
+    ``_ensure_comment_relay_started`` notice that the session moved to a
+    different agent and replace the relay, instead of leaving the previous
+    agent's surface advertised to the new harness.
+
+    :param relay: The relay currently serving the session.
+    :param spec_entry: Resolved spec the advertised surface was built from,
+        compared by identity: the session spec cache hands back the same
+        object until an agent switch or an agent update evicts it, so a
+        changed object means the surface has to be rebuilt. ``None`` when
+        the spec could not be resolved and the fallback surface was used.
+    :param bridge_dir: Directory the relay wrote ``tool_relay.json`` into,
+        e.g. ``Path("/tmp/omnigent-bridge/conv_abc123")``.
+    """
+
+    relay: ClaudeNativeToolRelay
+    spec_entry: _SpecEntry | None
+    bridge_dir: Path
+
+
+@dataclasses.dataclass(frozen=True)
+class _SessionInitContext:
+    """Metadata source selected before shared session initialization runs."""
+
+    envelope: RunnerSessionInitEnvelope | None
+
+    @property
+    def labels(self) -> Mapping[str, str] | None:
+        """Return server-supplied labels, or ``None`` on the legacy path."""
+        return self.envelope.snapshot.labels if self.envelope is not None else None
+
+    @property
+    def routing_class(self) -> SessionRoutingClass:
+        """Return the session's Smart Routing class.
+
+        The legacy path carries no snapshot, so it reads as plain — a
+        session whose routing state cannot be established must not pay any
+        routing-path cost.
+        """
+        if self.envelope is None:
+            return PLAIN_SESSION
+        snapshot = self.envelope.snapshot
+        return routing_class_from_snapshot(
+            cost_control_mode=snapshot.cost_control_mode_override,
+            harness_override=snapshot.harness_override,
+            labels=snapshot.labels,
+        )
+
+
+# Language constant the omnigent YAML translator stamps on callable-backed
+# tools (omnigent/spec/omnigent.py:OMNIGENT_TOOL_LANGUAGE). Duplicated rather
+# than imported to avoid pulling the heavy translator module in for one
+# string — same rationale as omnigent/tools/local_callable.py.
+_OMNIGENT_CALLABLE_LANGUAGE = "omnigent-python-callable"
+
+
+def _looks_like_file_path(path: str) -> bool:
+    """
+    Return whether *path* is a filesystem path rather than a dotted import.
+
+    File-based local tools are discovered as ``tools/python/foo.py`` /
+    ``tools/typescript/foo.ts`` — always carrying a path separator and a
+    source extension (see :func:`omnigent.spec.parser._discover_local_tools`).
+    Callable-backed tools store a dotted import path (``pkg.mod.func``) in the
+    same field — no separator, no source extension. This structural test is
+    the primary guard so a rename of the callable-tool *language* string can
+    never reintroduce the workdir-mangling bug.
+
+    :param path: A :class:`LocalToolInfo` ``path`` value.
+    :returns: ``True`` when *path* is a file path safe to resolve onto the
+        workdir; ``False`` for dotted import paths.
+    """
+    return "/" in path or os.sep in path or path.endswith((".py", ".ts"))
+
+
+def _spec_with_workdir_paths(
+    spec: AgentSpec | None,
+    workdir: Path | None,
+) -> AgentSpec | None:
+    if workdir is None or spec is None:
+        return spec
+    local_tools = getattr(spec, "local_tools", None)
+    if not local_tools:
+        return spec
+    resolved_tools: list[LocalToolInfo] = []
+    changed = False
+    for info in local_tools:
+        path = getattr(info, "path", None)
+        # Only resolve genuine file paths onto the workdir. Callable-backed
+        # tools store a dotted import path (``pkg.mod.func``) in the same
+        # field; joining that to the workdir corrupts it, the import fails,
+        # the tool never registers, and any tool_call policy narrowed to it
+        # can never fire. The structural file-vs-dotted check is the primary
+        # guard; the language check is belt-and-suspenders.
+        if (
+            path
+            and getattr(info, "language", None) != _OMNIGENT_CALLABLE_LANGUAGE
+            and _looks_like_file_path(path)
+            and not Path(path).is_absolute()
+        ):
+            resolved_tools.append(dataclasses.replace(info, path=str((workdir / path).resolve())))
+            changed = True
+        else:
+            resolved_tools.append(info)
+    if not changed:
+        return spec
+    return dataclasses.replace(spec, local_tools=resolved_tools)
+
+
+@dataclasses.dataclass
+class TurnDispatch:
+    """
+    Runner-side dispatch context for a single turn.
+
+    Carries metadata the runner needs for harness resolution,
+    MCP schema injection, and system prompt — separated from
+    the harness message body so no field-stripping is needed.
+
+    :param agent_id: Agent identifier for spec resolution,
+        e.g. ``"ag_abc123"``.
+    :param harness: Harness type, e.g. ``"openai-agents"``.
+    :param has_mcp_servers: Whether to inject MCP tool schemas.
+    :param instructions: System prompt for the LLM.
+    :param agent_version: Spec version for invalidation.
+    :param spawn_env: Harness subprocess environment overrides.
+    :param client_side_tool_names: Names of request-supplied
+        client-side tools for this turn (e.g. ``{"Read", "Glob"}``).
+        These are executed by the caller, not the runner, so the
+        proxy_stream relays their ``action_required`` events upstream
+        to tunnel rather than dispatching them locally.
+    """
+
+    agent_id: str | None = None
+    harness: str | None = None
+    has_mcp_servers: bool = False
+    instructions: str | None = None
+    agent_version: int | None = None
+    spawn_env: dict[str, str] | None = None
+    client_side_tool_names: frozenset[str] = frozenset()
+
+
+@dataclasses.dataclass
+class InstructionComposition:
+    """Runner-local, never-serialized view of this turn's instruction state.
+
+    Computed once inside ``_stream_message_to_harness`` (the point where the
+    background and direct-stream dispatch paths converge) and consumed
+    in-process by the single delivery-gap warn check and by delivery
+    channels (opencode-native, hermes) that must not leak the fabricated
+    ``"You are a helpful assistant."`` fallback. Never attached to
+    ``TurnDispatch``, ``MessageEvent``, ``CreateResponseRequest``, or
+    ``ExecutorConfig`` — the wire shape is unchanged from today.
+
+    :param authored_present: Whether ``AgentSpec.instructions`` is
+        non-empty/non-whitespace, resolved pre-composition.
+    :param composed: The meaningful composed text (author + applicable
+        framework instructions), or ``None`` if there is truly nothing.
+    """
+
+    authored_present: bool
+    composed: str | None
+
+
+# Harnesses whose executor reads the wire ``instructions`` field itself and
+# needs the gated ``InstructionComposition.composed`` value there instead of
+# the default fallback-including composed-per-turn string — opencode-native
+# via its NativePrompt.system_prompt; hermes via HermesExecutor.run_turn's
+# system_prompt param. See the harness-conditional swap in
+# _stream_message_to_harness.
+_GATED_COMPOSED_INSTRUCTION_HARNESSES = frozenset({"opencode-native", "hermes"})
+
+
+def _wrap_as_message_event(body: _JsonObject) -> _JsonObject:
+    """
+    Adapt a ``CreateResponseRequest``-shaped body into a
+    :class:`MessageEvent` body for the harness's discriminated
+    ``POST /v1/sessions/{id}/events`` endpoint.
+
+    The runtime still synthesizes ``CreateResponseRequest``-shaped
+    bodies internally to drive harness turns; this helper renames
+    ``input`` → ``content`` and stamps the discriminator
+    (``type="message"``) and role (``role="user"``) fields without
+    copying every other field by name — the harness's
+    :class:`MessageEvent` accepts arbitrary extras and forwards them
+    onto its synthesized :class:`CreateResponseRequest`, so
+    passthrough is automatic.
+
+    :param body: The runner's incoming JSON body, e.g.
+        ``{"model": "agent", "input": [...], "tools": [...]}``.
+    :returns: A new dict in :class:`MessageEvent` shape, e.g.
+        ``{"type": "message", "role": "user", "model": "agent",
+        "content": [...], "tools": [...]}``. Does not mutate the
+        input dict.
+    """
+    event_body = dict(body)
+    event_body["type"] = "message"
+    event_body["role"] = "user"
+    if "input" in event_body:
+        event_body["content"] = event_body.pop("input")
+    return event_body
+
+
+def _decode_framework_object(value: object) -> _JsonObject:
+    """Normalize tool arguments/results into the lifecycle's object shape."""
+    if isinstance(value, dict):
+        return cast(_JsonObject, value)
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {"result": value}
+        if isinstance(parsed, dict):
+            return cast(_JsonObject, parsed)
+        return {"result": value}
+    return {"result": value}
+
+
+def _framework_repair_turn_body(
+    original: _JsonObject,
+    repair_message: Mapping[str, object],
+) -> _JsonObject:
+    """Build an internal native continuation while preserving tools/instructions."""
+    repaired = dict(original)
+    repaired.pop("input", None)
+    repaired["type"] = "message"
+    repaired["role"] = "user"
+    repaired["content"] = [
+        {
+            "type": "input_text",
+            "text": str(repair_message.get("content") or "Finish framework verification."),
+        }
+    ]
+    return repaired
+
+
+def _native_k7_terminal_error(max_repair_rounds: int, exit_code: int | None) -> _JsonObject:
+    """Describe exhausted framework verification without deep-callsite formatting noise."""
+    rendered_exit_code = "unknown" if exit_code is None else str(exit_code)
+    return {
+        "code": "native_verification_incomplete",
+        "message": (
+            f"Native framework verification failed after {max_repair_rounds} repair rounds "
+            f"(last exit code: {rendered_exit_code})."
+        ),
+    }
+
+
+class _ContextWindowOverflow(Exception):
+    """
+    Raised and caught inside ``proxy_stream`` when the harness reports a
+    context-window overflow, so both live and background turns end the
+    same way.
+
+    :param max_tokens: The model's context window.
+    :param actual_tokens: The prompt size that overflowed.
+    """
+
+    def __init__(self, max_tokens: int, actual_tokens: int) -> None:
+        self.max_tokens = max_tokens
+        self.actual_tokens = actual_tokens
+        super().__init__(f"context window exceeded: {actual_tokens} > {max_tokens}")
+
+
+_CONTEXT_OVERFLOW_PATTERNS = (
+    "context_length_exceeded",
+    "context window",
+    "maximum context length",
+    "prompt is too long",
+)
+
+
+def _is_context_overflow_error(event: _JsonObject) -> tuple[int, int] | None:
+    """
+    Check if a ``response.failed`` SSE event indicates a context-window overflow.
+
+    :param event: The parsed SSE event dict.
+    :returns: ``(max_tokens, actual_tokens)`` if overflow detected, else ``None``.
+    """
+    if event.get("type") != "response.failed":
+        return None
+    error = cast(_JsonObject, event.get("error", {}))
+    msg = str(error.get("message", "")).lower()
+    if not any(pat in msg for pat in _CONTEXT_OVERFLOW_PATTERNS):
+        return None
+    actual_gt_max = re.search(r"(\d{4,})\D*>\D*(\d{4,})", msg)
+    if actual_gt_max is not None:
+        return int(actual_gt_max.group(2)), int(actual_gt_max.group(1))
+
+    numbers = re.findall(r"(\d{4,})", msg)
+    if len(numbers) >= 2:
+        return int(numbers[-2]), int(numbers[-1])
+    if len(numbers) == 1:
+        return int(numbers[0]), int(numbers[0]) + 1
+    return 128000, 128001
+
+
+def _response_failed_event(error: Mapping[str, object]) -> bytes:
+    """
+    Encode one ``response.failed`` SSE frame.
+
+    Keep a top-level ``error`` mirror for older tests/debuggers that
+    inspected the legacy runner proxy shape directly.
+
+    :param error: Error payload to place under ``response.error``,
+        e.g. ``{"code": "connection_error", "message": "dropped"}``.
+    :returns: UTF-8 encoded SSE frame bytes.
+    """
+    response = {"status": "failed", "error": error}
+    payload = json.dumps({"type": "response.failed", "response": response, "error": error})
+    return f"event: response.failed\ndata: {payload}\n\n".encode()
+
+
+async def _resolve_forwarded_message_content(
+    content: list[_JsonObject],
+    *,
+    session_id: str,
+    server_client: httpx.AsyncClient,
+) -> list[_JsonObject]:
+    """Resolve server-uploaded ``file_id`` blocks inside the runner.
+
+    Remote Omnigent servers can forward session messages with raw file IDs
+    because their file store is not available to the out-of-process
+    runner. The runner can still fetch bytes through the session-scoped
+    file resource endpoint and inline them before handing content to a
+    harness. Blocks already resolved by the server pass through.
+    """
+    if not any(isinstance(block, dict) and has_unresolved_file_id(block) for block in content):
+        return content
+
+    resolved: list[_JsonObject] = []
+    changed = False
+    for block in content:
+        new_block = None
+        if isinstance(block, dict) and has_unresolved_file_id(block):
+            new_block = await resolve_file_id_block(
+                block, session_id=session_id, client=server_client
+            )
+        if new_block is None:
+            resolved.append(block)
+        else:
+            resolved.append(new_block)
+            changed = True
+
+    return resolved if changed else content
+
+
+def _inject_mcp_schemas(
+    event_body: _JsonObject,
+    mcp_schemas: list[_JsonObject],
+) -> None:
+    """Append *mcp_schemas* to ``event_body["tools"]`` in place.
+
+    Preserves any existing tools (builtins / client-side from the AP
+    server) and adds MCP schemas after them. No-op when *mcp_schemas*
+    is empty. See ``designs/RUNNER_MCP.md`` §Schema injection.
+
+    Skips schemas already present by name: the per-session tool cache
+    also folds in MCP schemas, and codex rejects duplicate tool names.
+    """
+    if not mcp_schemas:
+        return
+    existing = cast(list[_JsonObject], event_body.get("tools") or [])
+    existing_names = {t.get("name") for t in existing if t.get("name")}
+    new_schemas = [s for s in mcp_schemas if s.get("name") not in existing_names]
+    event_body["tools"] = list(existing) + new_schemas
+
+
+def _schema_tool_name(schema: _JsonObject) -> str | None:
+    """
+    Extract a tool name from either supported OpenAI schema shape.
+
+    :param schema: A nested request/builtin schema (``function.name``) or a
+        flat Proxy MCP schema (top-level ``name``).
+    :returns: The tool name (e.g. ``"Read"``), or ``None`` when the
+        schema is malformed / nameless.
+    """
+    function = schema.get("function")
+    if isinstance(function, dict):
+        name = function.get("name")
+        if isinstance(name, str):
+            return name
+    name = schema.get("name")
+    return name if isinstance(name, str) else None
+
+
+def _merge_request_client_tools(
+    spec_tools: list[_JsonObject],
+    client_tools: list[_JsonObject],
+) -> list[_JsonObject]:
+    """
+    Append request-supplied client-side tools to the spec tool schemas.
+
+    The runner-native session path assembles the harness tool list from
+    the agent spec's builtin + MCP schemas only. Client-side tools the
+    caller registers on the event (``request.tools`` — e.g. a REPL's
+    ``Read`` / ``Write`` / ``Glob``) must also reach non-native harnesses
+    so the model can emit them. The resulting call is not in
+    ``_ALL_LOCAL_TOOLS``, so ``dispatch_tool_locally`` relays the
+    ``action_required`` event upstream and it tunnels back to the caller.
+    Without this merge the schemas never reach the executor and the model
+    cannot invoke client tools at all.
+
+    Builtins win on a name clash. Framework capability names are reserved even
+    when the current role does not receive that capability, so request tools
+    cannot self-grant a protocol operation such as ``delivery_receipt``.
+
+    :param spec_tools: Spec-derived builtin + MCP tool schemas, each in
+        nested OpenAI format, e.g.
+        ``{"type": "function", "function": {"name": "load_skill", ...}}``.
+    :param client_tools: Request-supplied client-side tool schemas in the
+        same nested OpenAI format, e.g.
+        ``{"type": "function", "function": {"name": "Read", ...}}``.
+    :returns: ``spec_tools`` followed by the named client tools whose names
+        don't collide with a spec tool. Non-dict and nameless client
+        entries are dropped. A fresh list; inputs are not mutated. Empty
+        when both inputs are empty.
+    """
+    seen: set[str] = {
+        name
+        for t in spec_tools
+        if isinstance(t, dict) and (name := _schema_tool_name(t)) is not None
+    }
+    merged: list[_JsonObject] = list(spec_tools)
+    for tool in client_tools:
+        if not isinstance(tool, dict):
+            continue
+        name = _schema_tool_name(tool)
+        # Drop nameless/malformed entries: the executor rejects an unnamed
+        # FunctionTool, so forwarding one would only risk a hard error.
+        if name is None or name in seen or is_framework_capability_tool_name(name):
+            continue
+        seen.add(name)
+        merged.append(tool)
+    return merged
+
+
+def _should_dispatch_tool_locally(
+    tool_name: str,
+    *,
+    dispatch: TurnDispatch | None,
+    is_client_side: bool = False,
+    is_mcp: bool,
+    is_runner_builtin: bool,
+    is_spec_local: bool,
+) -> bool:
+    """
+    Decide whether the runner dispatches *tool_name* locally vs. relays it.
+
+    Client-side (request-supplied) tools execute on the caller, so their
+    ``action_required`` events must relay upstream to tunnel — dispatching
+    them locally would error ``"<tool> not in local dispatch table"``. Every
+    other tool keeps the prior behavior, including the ``dispatch is not
+    None`` catch-all that covers spec-local / UC / spec-callable tools in
+    session-native mode.
+
+    :param tool_name: The tool the LLM called, e.g. ``"Read"`` or
+        ``"sys_session_send"``.
+    :param dispatch: The turn's :class:`TurnDispatch` (carries
+        ``client_side_tool_names``), or ``None`` on the legacy path.
+    :param is_client_side: Explicit request-tool ownership for paths that do
+        not carry a :class:`TurnDispatch` (notably direct session streams).
+    :param is_mcp: ``True`` when *tool_name* is an MCP-server tool for
+        this turn.
+    :param is_runner_builtin: ``True`` when *tool_name* is a
+        runner-dispatched builtin (``should_dispatch_locally(tool_name)``).
+    :param is_spec_local: ``True`` when *tool_name* is a spec-declared
+        local python/callable tool.
+    :returns: ``True`` to dispatch locally on the runner; ``False`` to
+        relay the ``action_required`` event upstream (client-side tunnel).
+    """
+    if is_client_side or (dispatch is not None and tool_name in dispatch.client_side_tool_names):
+        return False
+    return dispatch is not None or is_mcp or is_runner_builtin or is_spec_local
+
+
+@dataclasses.dataclass
+class _SubagentWorkEntry:
+    """
+    Runner-local state for one asynchronous ``sys_session_send`` dispatch.
+
+    :param parent_session_id: Parent session id that invoked
+        ``sys_session_send``, e.g. ``"conv_parent123"``.
+    :param child_session_id: Child session id used as the work handle,
+        e.g. ``"conv_child456"``.
+    :param work_id: Unique id for this dispatch to the child session,
+        e.g. ``"subagent_a1b2c3"``.
+    :param agent: Sub-agent name from the parent spec, e.g.
+        ``"researcher"``.
+    :param title: Caller-provided child instance title, e.g. ``"auth"``.
+    :param wrapper_label: Optional terminal wrapper label from the
+        child session, e.g. ``"codex-native-ui"`` for codex-native
+        native sub-agents.
+    :param created_by: Human actor that dispatched this child turn, if
+        known from the parent turn context.
+    :param status: Current work status, e.g. ``"launching"`` or
+        ``"running"``.
+    :param output: Terminal child output or error text. ``None``
+        while the work is still running.
+    :param created_at: Unix timestamp when the dispatch was registered.
+    :param completed_at: Unix timestamp when the dispatch reached a
+        terminal status, or ``None`` while running.
+    :param delivered: Whether the terminal payload has been pushed to
+        the parent's inbox.
+    """
+
+    parent_session_id: str
+    child_session_id: str
+    work_id: str
+    agent: str
+    title: str
+    wrapper_label: str | None = None
+    created_by: str | None = None
+    status: str = "launching"
+    output: str | None = None
+    created_at: float = dataclasses.field(default_factory=time.time)
+    completed_at: float | None = None
+    delivered: bool = False
+    #: The child's turn epoch when this dispatch's turn bound its slot, so a
+    #: cancel can name the turn it means (``None`` until the turn starts).
+    turn_epoch: int | None = None
+    changed: asyncio.Event = dataclasses.field(default_factory=asyncio.Event, repr=False)
+    cancelled_task_snapshots: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    cancellation_snapshot_pending: bool = False
+    cancellation_lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock, repr=False)
+    on_task_closed: Callable[[str, str], None] | None = dataclasses.field(default=None, repr=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class _SubagentDeliveryAck:
+    """
+    Result of attempting to deliver a terminal sub-agent payload.
+
+    :param entry: Work entry whose delivery was attempted, or ``None``
+        when the child session is not tracked in the work registry.
+    :param delivered: Whether the payload is confirmed delivered to the
+        parent inbox. True for both first delivery and already-delivered
+        duplicate terminal reports.
+    :param delivered_now: Whether this attempt pushed a new payload into
+        the parent inbox.
+    :param reason: Machine-readable outcome, e.g. ``"delivered"`` or
+        ``"missing_parent_inbox"``.
+    """
+
+    entry: _SubagentWorkEntry | None
+    delivered: bool
+    delivered_now: bool
+    reason: str
+
+
+_subagent_work_by_child: dict[str, _SubagentWorkEntry] = {}
+_subagent_work_by_parent: dict[str, set[str]] = {}
+_subagent_result_waiters: dict[str, set[asyncio.Event]] = {}
+
+
+async def reconcile_cancelled_subagent(
+    entry: _SubagentWorkEntry, client: httpx.AsyncClient
+) -> None:
+    """Serialize retries so no cancellation receipt can outlive a successful cleanup."""
+    async with entry.cancellation_lock:
+        await _reconcile_cancelled_subagent_locked(entry, client)
+
+
+async def _reconcile_cancelled_subagent_locked(
+    entry: _SubagentWorkEntry, client: httpx.AsyncClient
+) -> None:
+    """Report exact cancelled attempts using runner authority, never agent task_finish."""
+    from omnigent.runner.identity import (
+        RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+    )
+
+    if entry.status != "cancelled" or get_subagent_work(entry.child_session_id) is not entry:
+        return
+    token = os.environ.get(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR)
+    if not token:
+        if entry.cancelled_task_snapshots or entry.cancellation_snapshot_pending:
+            _logger.warning("Cancelled child task reconciliation requires bound runner authority")
+        return
+    if entry.cancellation_snapshot_pending:
+        try:
+            response = await client.get(
+                "/v1/tasks",
+                params={
+                    "conversation_id": entry.child_session_id,
+                    "state": "running",
+                    "limit": 500,
+                },
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            body = response.json()
+            tasks = body.get("data") if isinstance(body, dict) else None
+            if (
+                not isinstance(tasks, list)
+                or len(tasks) >= 500
+                or not all(
+                    isinstance(task, dict)
+                    and isinstance(task.get("id"), str)
+                    and isinstance(task.get("attempts"), int)
+                    and not isinstance(task.get("attempts"), bool)
+                    and task["attempts"] > 0
+                    and task.get("conversation_id") == entry.child_session_id
+                    and task.get("state") == "running"
+                    for task in tasks
+                )
+            ):
+                raise ValueError("Incomplete cancelled child task snapshot")
+            entry.cancelled_task_snapshots = [
+                {"id": task["id"], "attempts": task["attempts"]} for task in tasks
+            ]
+            entry.cancellation_snapshot_pending = False
+        except (httpx.HTTPError, ValueError):
+            _logger.warning(
+                "Post-cancellation task snapshot unavailable; cleanup remains pending",
+                exc_info=True,
+            )
+            return
+    for snapshot in list(entry.cancelled_task_snapshots):
+        if get_subagent_work(entry.child_session_id) is not entry:
+            return
+        try:
+            response = await client.post(
+                f"/v1/tasks/{snapshot['id']}/cancelled-attempt",
+                json={"conversation_id": entry.child_session_id, "attempts": snapshot["attempts"]},
+                headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            receipt = response.json()
+            task = receipt.get("task")
+            resolved = receipt.get("changed") is True or (
+                isinstance(task, dict)
+                and (
+                    task.get("state") != "running"
+                    or task.get("attempts") != snapshot["attempts"]
+                    or task.get("conversation_id") != entry.child_session_id
+                )
+            )
+            if resolved and snapshot in entry.cancelled_task_snapshots:
+                if (
+                    isinstance(task, dict)
+                    and task.get("state") in ("abandoned", "failed", "succeeded")
+                    and entry.on_task_closed is not None
+                ):
+                    entry.on_task_closed(str(snapshot["id"]), str(task["state"]))
+                entry.cancelled_task_snapshots.remove(snapshot)
+        except (httpx.HTTPError, ValueError):
+            _logger.warning("Cancelled child task reconciliation failed", exc_info=True)
+
+
+async def _bounded_cancelled_cleanup(entry: _SubagentWorkEntry, client: httpx.AsyncClient) -> None:
+    try:
+        async with asyncio.timeout(15):
+            await reconcile_cancelled_subagent(entry, client)
+    except TimeoutError:
+        _logger.warning("Cancelled child task reconciliation timed out; next send will retry")
+
+
+def interrupt_subagent_result_waits(parent_session_id: str) -> None:
+    """Release bounded tool waits when the parent receives new input or stops."""
+    for event in _subagent_result_waiters.get(parent_session_id, ()):
+        event.set()
+
+
+async def wait_subagent_result(entry: _SubagentWorkEntry, seconds: float) -> str:
+    """Wait on this dispatch's event, never on model-generated polling."""
+    interrupted = asyncio.Event()
+    waiters = _subagent_result_waiters.setdefault(entry.parent_session_id, set())
+    waiters.add(interrupted)
+    tasks: list[asyncio.Task[bool]] = []
+    try:
+        if entry.status in _SUBAGENT_TERMINAL_STATUSES:
+            return "terminal"
+        if get_subagent_work(entry.child_session_id) is not entry:
+            return "superseded"
+        tasks = [
+            asyncio.create_task(entry.changed.wait()),
+            asyncio.create_task(interrupted.wait()),
+        ]
+        done, _ = await asyncio.wait(tasks, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+        if interrupted.is_set():
+            return "interrupted"
+        if get_subagent_work(entry.child_session_id) is not entry:
+            return "superseded"
+        return "terminal" if done else "timed_out"
+    finally:
+        waiters.discard(interrupted)
+        if not waiters:
+            _subagent_result_waiters.pop(entry.parent_session_id, None)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+_drained_delivered_subagent_children: set[str] = set()
+
+# Per-(parent, agent_type) monotonic ordinal counter for structured
+# sub-agent names (e.g. "researcher-1", "researcher-2").
+_subagent_ordinal_counters: dict[tuple[str, str], int] = {}
+
+
+def next_subagent_ordinal(parent_session_id: str, agent_type: str) -> int:
+    """Return the next ordinal for a (parent, agent_type) pair and bump the counter."""
+    key = (parent_session_id, agent_type)
+    ordinal = _subagent_ordinal_counters.get(key, 0) + 1
+    _subagent_ordinal_counters[key] = ordinal
+    return ordinal
+
+
+def recover_subagent_ordinals(
+    parent_session_id: str,
+    agent_type: str,
+    existing_children: list[dict[str, object]],
+) -> None:
+    """Set the ordinal high-water mark from existing children after a runner restart."""
+    import re
+
+    key = (parent_session_id, agent_type)
+    if key in _subagent_ordinal_counters:
+        return
+    pattern = re.compile(rf"^{re.escape(agent_type)}-(\d+)$")
+    max_ordinal = 0
+    for child in existing_children:
+        session_name = child.get("session_name")
+        if isinstance(session_name, str):
+            m = pattern.match(session_name)
+            if m:
+                max_ordinal = max(max_ordinal, int(m.group(1)))
+    _subagent_ordinal_counters[key] = max_ordinal
+
+
+def register_subagent_work(
+    *,
+    parent_session_id: str,
+    child_session_id: str,
+    agent: str,
+    title: str,
+    wrapper_label: str | None = None,
+    created_by: str | None = None,
+) -> _SubagentWorkEntry:
+    """
+    Register one running sub-agent dispatch.
+
+    Re-registering the same child replaces the prior entry so a
+    repeated send to an existing child represents the latest turn.
+
+    :param parent_session_id: Parent session id, e.g.
+        ``"conv_parent123"``.
+    :param child_session_id: Child session id, e.g.
+        ``"conv_child456"``.
+    :param agent: Sub-agent name, e.g. ``"researcher"``.
+    :param title: Sub-agent instance title, e.g. ``"auth"``.
+    :param wrapper_label: Optional child ``omnigent.wrapper``
+        label, e.g. ``"claude-code-native-ui"``.
+    :param created_by: Human actor that dispatched this child turn, if
+        known from the parent turn context.
+    :returns: The registered work entry.
+    """
+    prior = _subagent_work_by_child.get(child_session_id)
+    if (
+        prior is not None
+        and prior.status == "cancelled"
+        and (prior.cancelled_task_snapshots or prior.cancellation_snapshot_pending)
+    ):
+        raise ValueError(
+            "Child cancellation reconciliation is pending; retry the send after cleanup"
+        )
+    if prior is not None:
+        prior.changed.set()
+        children = _subagent_work_by_parent.get(prior.parent_session_id)
+        if children is not None:
+            children.discard(child_session_id)
+            if not children:
+                _subagent_work_by_parent.pop(prior.parent_session_id, None)
+
+    entry = _SubagentWorkEntry(
+        parent_session_id=parent_session_id,
+        child_session_id=child_session_id,
+        work_id=f"subagent_{uuid.uuid4().hex[:12]}",
+        agent=agent,
+        title=title,
+        wrapper_label=wrapper_label,
+        created_by=created_by,
+    )
+    _drained_delivered_subagent_children.discard(child_session_id)
+    _subagent_work_by_child[child_session_id] = entry
+    _subagent_work_by_parent.setdefault(parent_session_id, set()).add(child_session_id)
+    return entry
+
+
+def get_subagent_work(child_session_id: str) -> _SubagentWorkEntry | None:
+    """
+    Return registered sub-agent work by child session id.
+
+    :param child_session_id: Child session id, e.g. ``"conv_child456"``.
+    :returns: The work entry, or ``None`` if the child is not tracked.
+    """
+    return _subagent_work_by_child.get(child_session_id)
+
+
+def mark_subagent_work_started(child_session_id: str) -> _SubagentWorkEntry | None:
+    """
+    Promote a sub-agent dispatch from launch bookkeeping to real execution.
+
+    ``sys_session_send`` creates the child session and registers work before
+    the child harness has proven it started. The first child
+    ``session.status:running`` / ``waiting`` edge is that proof.
+
+    :param child_session_id: Child session id, e.g. ``"conv_child456"``.
+    :returns: The updated work entry, or ``None`` if the child is untracked.
+    """
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is None:
+        return None
+    if entry.status == "launching":
+        entry.status = "running"
+    return entry
+
+
+def unregister_subagent_work(
+    child_session_id: str,
+    *,
+    work_id: str | None = None,
+    remember_drained_delivery: bool = False,
+) -> None:
+    """
+    Remove sub-agent work tracking for a child session.
+
+    Used when the child-message POST fails before a handle has been
+    returned to the LLM.
+
+    :param child_session_id: Child session id, e.g. ``"conv_child456"``.
+    :param work_id: Optional dispatch id guard. When provided, the
+        current registry entry is removed only if it still belongs to
+        that dispatch.
+    :param remember_drained_delivery: Whether to remember a delivered
+        entry as drained so duplicate terminal status reports for the
+        same child are acknowledged as already delivered.
+    :returns: None.
+    """
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is None:
+        return
+    if work_id is not None and entry.work_id != work_id:
+        return
+    if (
+        remember_drained_delivery
+        and entry.status == "cancelled"
+        and (entry.cancelled_task_snapshots or entry.cancellation_snapshot_pending)
+    ):
+        # Reading the terminal inbox item does not discharge task cleanup.
+        return
+    if remember_drained_delivery and entry.delivered:
+        _drained_delivered_subagent_children.add(child_session_id)
+    _subagent_work_by_child.pop(child_session_id, None)
+    entry.changed.set()
+    children = _subagent_work_by_parent.get(entry.parent_session_id)
+    if children is None:
+        return
+    children.discard(child_session_id)
+    if not children:
+        _subagent_work_by_parent.pop(entry.parent_session_id, None)
+
+
+def unregister_subagent_work_for_session(session_id: str) -> None:
+    """
+    Remove sub-agent work associated with a deleted session.
+
+    A deleted session can be either the child work handle itself or
+    the parent that owns several child handles. Both indexes are
+    cleaned so runner-local state cannot outlive the session tree.
+
+    :param session_id: Session id being deleted, e.g.
+        ``"conv_parent123"`` or ``"conv_child456"``.
+    :returns: None.
+    """
+    unregister_subagent_work(session_id)
+    interrupt_subagent_result_waits(session_id)
+    _drained_delivered_subagent_children.discard(session_id)
+    for child_id in list(_subagent_work_by_parent.get(session_id, set())):
+        unregister_subagent_work(child_id)
+        _drained_delivered_subagent_children.discard(child_id)
+    _subagent_work_by_parent.pop(session_id, None)
+
+
+def list_subagent_work(parent_session_id: str) -> list[_SubagentWorkEntry]:
+    """
+    List sub-agent work registered by a parent session.
+
+    :param parent_session_id: Parent session id, e.g.
+        ``"conv_parent123"``.
+    :returns: Work entries ordered by creation time.
+    """
+    child_ids = _subagent_work_by_parent.get(parent_session_id, set())
+    entries = [
+        entry
+        for child_id in child_ids
+        if (entry := _subagent_work_by_child.get(child_id)) is not None
+    ]
+    return sorted(entries, key=lambda entry: entry.created_at)
+
+
+def mark_subagent_work_terminal(
+    child_session_id: str,
+    *,
+    status: str,
+    output: str | None,
+) -> _SubagentDeliveryAck:
+    """
+    Mark a sub-agent dispatch terminal and notify the parent inbox.
+
+    :param child_session_id: Child session id, e.g. ``"conv_child456"``.
+    :param status: Terminal status: ``"completed"``, ``"failed"``, or
+        ``"cancelled"``.
+    :param output: Child output or error text. ``None`` means the
+        completion had no assistant text to deliver.
+        If an earlier terminal report could not be delivered, a later
+        report for the same child replaces the undelivered status and
+        output before retrying parent inbox delivery.
+    :returns: Delivery acknowledgement for this terminal report.
+    :raises ValueError: If ``status`` is not terminal.
+    """
+    if status not in _SUBAGENT_TERMINAL_STATUSES:
+        raise ValueError(
+            f"sub-agent terminal status must be one of "
+            f"{sorted(_SUBAGENT_TERMINAL_STATUSES)}; got {status!r}"
+        )
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is None:
+        if child_session_id in _drained_delivered_subagent_children:
+            return _SubagentDeliveryAck(
+                entry=None,
+                delivered=True,
+                delivered_now=False,
+                reason=_SUBAGENT_DELIVERY_ALREADY_DELIVERED,
+            )
+        return _SubagentDeliveryAck(
+            entry=None,
+            delivered=False,
+            delivered_now=False,
+            reason=_SUBAGENT_DELIVERY_UNTRACKED,
+        )
+    if entry.status in _SUBAGENT_TERMINAL_STATUSES:
+        if entry.delivered:
+            return _SubagentDeliveryAck(
+                entry=entry,
+                delivered=True,
+                delivered_now=False,
+                reason=_SUBAGENT_DELIVERY_ALREADY_DELIVERED,
+            )
+        # A late stop_session-driven "cancelled" must not downgrade an
+        # already-recorded "completed"/"failed" still awaiting delivery.
+        if status != "cancelled" or entry.status == "cancelled":
+            entry.status = status
+            entry.output = output
+            entry.completed_at = time.time()
+        return _deliver_subagent_completion(entry)
+    entry.status = status
+    entry.output = output
+    entry.completed_at = time.time()
+    return _deliver_subagent_completion(entry)
+
+
+def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDeliveryAck:
+    """
+    Push a terminal sub-agent payload into the parent session inbox.
+
+    :param entry: Terminal sub-agent work entry to deliver.
+    :returns: Delivery acknowledgement describing whether the payload is
+        confirmed in the parent inbox.
+    """
+    entry.changed.set()
+    if entry.delivered:
+        return _SubagentDeliveryAck(
+            entry=entry,
+            delivered=True,
+            delivered_now=False,
+            reason=_SUBAGENT_DELIVERY_ALREADY_DELIVERED,
+        )
+    inbox = _session_inboxes_ref.get(entry.parent_session_id)
+    if inbox is None:
+        _logger.warning(
+            "Sub-agent work completed but parent inbox is missing; parent=%s child=%s",
+            entry.parent_session_id,
+            entry.child_session_id,
+        )
+        return _SubagentDeliveryAck(
+            entry=entry,
+            delivered=False,
+            delivered_now=False,
+            reason=_SUBAGENT_DELIVERY_MISSING_PARENT_INBOX,
+        )
+    output = entry.output
+    if output is None:
+        output = "[System: sub-agent completed with no output]"
+    inbox.put_nowait(
+        {
+            "type": "sub_agent",
+            "work_id": entry.work_id,
+            "task_id": entry.child_session_id,
+            "handle_id": entry.child_session_id,
+            "conversation_id": entry.child_session_id,
+            "tool_name": entry.agent,
+            "agent": entry.agent,
+            "title": entry.title,
+            "status": entry.status,
+            "output": output,
+        }
+    )
+    entry.delivered = True
+    return _SubagentDeliveryAck(
+        entry=entry,
+        delivered=True,
+        delivered_now=True,
+        reason=_SUBAGENT_DELIVERY_DELIVERED,
+    )
+
+
+async def _wake_retry_sleep(seconds: float) -> None:
+    """
+    Sleep between sub-agent wake-POST retries.
+
+    Indirection point so tests can stub the backoff without clobbering the
+    process-wide ``asyncio.sleep`` (the ``no-global-asyncio-patch`` lint
+    hook bans patching the module singleton).
+
+    :param seconds: Seconds to wait before the next retry, e.g. ``0.5``.
+    :returns: None.
+    """
+    await asyncio.sleep(seconds)
+
+
+def _wake_post_is_retryable(exc: httpx.HTTPError) -> bool:
+    """
+    Return whether a failed wake POST should be retried.
+
+    Transport-level failures (connect/read errors, timeouts) are always
+    retryable. A non-2xx response surfaces as :class:`httpx.HTTPStatusError`:
+    5xx statuses are transient (notably the 503 ``RUNNER_UNAVAILABLE`` that
+    Omnigent returns while the parent's runner tunnel is reconnecting), as
+    are a few 4xx codes; every other 4xx is a permanent client-side rejection
+    that retrying cannot fix.
+
+    :param exc: HTTP error raised by the wake POST or ``raise_for_status``,
+        e.g. an ``httpx.HTTPStatusError`` wrapping a 503 response.
+    :returns: ``True`` if a bounded retry is worthwhile, else ``False``.
+    """
+    if not isinstance(exc, httpx.HTTPStatusError):
+        # Transport failure — the POST may never have reached Omnigent.
+        return True
+    status_code = exc.response.status_code
+    if status_code >= 500:
+        return True
+    return status_code in _WAKE_POST_TRANSIENT_4XX
+
+
+async def _deliver_subagent_wake_post(
+    server_client: httpx.AsyncClient,
+    parent_id: str,
+    notice: str,
+    *,
+    created_by: str | None = None,
+) -> bool:
+    """
+    POST a sub-agent wake notice with a bounded retry on transient failure.
+
+    httpx does not raise on a non-2xx response, so a real 503
+    ``RUNNER_UNAVAILABLE`` JSON response (routine while the parent's runner
+    tunnel reconnects) would otherwise be treated as a successful delivery.
+    This calls ``raise_for_status`` to turn any non-2xx into a failure and
+    retries transient failures up to :data:`_WAKE_POST_MAX_ATTEMPTS` with
+    exponential backoff, because the wake is the sole delivery signal for
+    the last child of a fan-out. Permanent 4xx rejections stop immediately.
+
+    :param server_client: Omnigent HTTP client for the runner subprocess.
+    :param parent_id: Parent session to wake, e.g. ``"conv_parent123"``.
+    :param notice: The ``[System: ...]`` notice text to inject.
+    :param created_by: Human actor that dispatched the completed child
+        turn, if known.
+    :returns: ``True`` if a 2xx was confirmed, ``False`` if every attempt
+        failed (transport error, timeout, or non-2xx response).
+    """
+    attribution_created_by = created_by
+    for attempt in range(1, _WAKE_POST_MAX_ATTEMPTS + 1):
+        try:
+            resp = await server_client.post(
+                f"/v1/sessions/{parent_id}/events",
+                json={
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": notice}],
+                    },
+                    **(
+                        {"created_by": attribution_created_by}
+                        if attribution_created_by is not None
+                        else {}
+                    ),
+                },
+                # The server gates this injected wake at the parent's REQUEST
+                # phase, which can PARK on a human ASK (e.g. session_cost_budget)
+                # for up to the deciding policy's ``ask_timeout`` (default one
+                # day). A 30s read budget severed that park after 30s → the
+                # TimeoutError below retried → each retry re-posted the notice
+                # and parked ANOTHER gate → duplicate approval cards, and the
+                # gate never cleanly blocked. Hold the read budget at one day so
+                # this POST waits for the real verdict (one held connection, one
+                # card); fast connect so an unreachable parent runner still
+                # fails out into the bounded retry below.
+                timeout=_ASK_GATE_DELIVERY_TIMEOUT,
+            )
+            # Treat a non-2xx RESPONSE (e.g. a genuine 503 JSONResponse) as a
+            # failure — httpx does not raise on status by itself.
+            resp.raise_for_status()
+            return True
+        except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+            if (
+                attribution_created_by is not None
+                and isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code == 403
+            ):
+                _logger.debug(
+                    "Sub-agent wake POST attribution rejected for parent=%s; "
+                    "retrying without actor",
+                    parent_id,
+                    extra={"session_id": runner_primary_session_id()},
+                )
+                attribution_created_by = None
+                continue
+            last_attempt = attempt >= _WAKE_POST_MAX_ATTEMPTS
+            retryable = isinstance(exc, asyncio.TimeoutError) or _wake_post_is_retryable(exc)
+            _logger.debug(
+                "Sub-agent wake POST attempt %d/%d for parent=%s failed (retryable=%s): %r",
+                attempt,
+                _WAKE_POST_MAX_ATTEMPTS,
+                parent_id,
+                retryable,
+                exc,
+                extra={"session_id": runner_primary_session_id()},
+            )
+            if last_attempt or not retryable:
+                return False
+            delay_s = min(
+                _WAKE_POST_RETRY_BASE_DELAY_S * (2 ** (attempt - 1)),
+                _WAKE_POST_RETRY_MAX_DELAY_S,
+            )
+            await _wake_retry_sleep(delay_s)
+    return False
+
+
+def _subagent_delivery_not_confirmed_response(
+    ack: _SubagentDeliveryAck,
+    *,
+    is_runner_known_subagent: bool,
+) -> JSONResponse | None:
+    """
+    Build a 503 response when a known sub-agent result was not delivered.
+
+    Top-level sessions also post terminal status but have no parent inbox, so
+    an untracked status remains a no-op unless the runner knows this session
+    was created as a sub-agent. For known sub-agents, Omnigent must not receive a
+    2xx acknowledgement unless the terminal payload is confirmed in the
+    parent's inbox.
+
+    :param ack: Delivery acknowledgement returned by
+        ``mark_subagent_work_terminal``.
+    :param is_runner_known_subagent: Whether runner session state identifies
+        the status sender as a sub-agent child.
+    :returns: A 503 JSON response when delivery is not confirmed, or ``None``
+        when the status can be acknowledged.
+    """
+    if ack.delivered:
+        return None
+    if ack.entry is None and not is_runner_known_subagent:
+        return None
+    reason = _SUBAGENT_DELIVERY_MISSING_WORK_ENTRY if ack.entry is None else ack.reason
+    detail_by_reason = {
+        _SUBAGENT_DELIVERY_MISSING_WORK_ENTRY: (
+            "Sub-agent terminal status arrived, but the runner has no "
+            "tracked work entry to deliver to the parent inbox."
+        ),
+        _SUBAGENT_DELIVERY_MISSING_PARENT_INBOX: (
+            "Sub-agent terminal status arrived, but the parent inbox is missing on this runner."
+        ),
+    }
+    detail = detail_by_reason[reason]
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "subagent_delivery_not_confirmed",
+            "reason": reason,
+            "detail": detail,
+        },
+    )
+
+
+def _format_subagent_wake_notice(*, agent: str, title: str, status: str, pending: int) -> str:
+    """
+    Build the framework notice that wakes a parent after a child finishes.
+
+    :param agent: Sub-agent name from the parent spec, e.g. ``"researcher"``.
+    :param title: Child instance title supplied at dispatch, e.g. ``"auth"``.
+    :param status: Terminal child status, e.g. ``"completed"``, ``"failed"``,
+        or ``"cancelled"``.
+    :param pending: Number of undrained items in the parent inbox, e.g. ``3``.
+    :returns: A ``[System: ...]`` notice string, e.g. ``"[System: sub-agent
+        researcher/auth finished (completed) — 1 result waiting in inbox. Call
+        sys_read_inbox to collect.]"``.
+    """
+    noun = "result" if pending == 1 else "results"
+    return (
+        f"[System: sub-agent {agent}/{title} finished ({status}) — "
+        f"{pending} {noun} waiting in inbox. Call sys_read_inbox to collect.]"
+    )
+
+
+# Max length of a child message preview mirrored to the parent stream.
+# Matches the server-side ``_latest_message_preview`` truncation so the
+# live runner-pushed preview and the snapshot preview look the same.
+_CHILD_PREVIEW_MAX_CHARS = 150
+
+
+@dataclasses.dataclass
+class _ChildParentMeta:
+    """Fan-out metadata for one child sub-agent session.
+
+    Lets the runner mirror a child's status/preview deltas onto the
+    PARENT's SSE stream — the child's own relay isn't running when only
+    the parent is viewed, and the runner runs the child turn (affinity).
+
+    :param parent_id: Parent session id whose stream receives the deltas.
+    :param title: Child title ``"{tool}:{session_name}"`` — carried in
+        status deltas so even a cold update has a display name.
+    :param tool: Sub-agent type, e.g. ``"researcher"``.
+    :param session_name: Sub-agent instance name, e.g. ``"auth"``.
+    :param last_busy: Last busy value fanned out, used to coalesce
+        duplicate status deltas. ``None`` until first publish.
+    :param last_task_status: Last child-rail task status fanned out, e.g.
+        ``"completed"``. Tracked separately so ``idle`` → ``failed`` emits
+        even though both states are non-busy.
+    :param last_error: Last child failure detail fanned out, used to emit a
+        new parent update when only the error changes, and to clear stale
+        errors on a later running/waiting edge.
+    """
+
+    parent_id: str
+    title: str
+    tool: str
+    session_name: str
+    last_busy: bool | None = None
+    last_task_status: str | None = None
+    last_error: tuple[str, str] | None = None
+
+
+# child_session_id -> :class:`_ChildParentMeta`. Populated at spawn (see
+# tool_dispatch._execute_subagent_tool), dropped when the child ends.
+_child_session_parents: dict[str, _ChildParentMeta] = {}
+
+
+def register_child_session(
+    child_session_id: str,
+    *,
+    parent_session_id: str,
+    title: str,
+    tool: str,
+    session_name: str,
+) -> None:
+    """
+    Record a child→parent mapping for SSE status/preview fan-out.
+
+    :param child_session_id: Child session id, e.g. ``"conv_child123"``.
+    :param parent_session_id: Parent session id whose stream should
+        receive the child's deltas, e.g. ``"conv_parent987"``.
+    :param title: Child title, ``"{tool}:{session_name}"``.
+    :param tool: Sub-agent type, e.g. ``"researcher"``.
+    :param session_name: Sub-agent instance name, e.g. ``"auth"``.
+    """
+    _child_session_parents[child_session_id] = _ChildParentMeta(
+        parent_id=parent_session_id,
+        title=title,
+        tool=tool,
+        session_name=session_name,
+    )
+
+
+def unregister_child_session(child_session_id: str) -> None:
+    """
+    Drop a child→parent mapping when the child session ends.
+
+    :param child_session_id: Child session id to forget.
+    """
+    _child_session_parents.pop(child_session_id, None)
+
+
+def _session_status_to_task_status(status: object) -> str | None:
+    """
+    Map a ``session.status`` value to a child summary ``current_task_status``.
+
+    The two vocabularies differ (session status vs. task status); this
+    keeps the child rail's status text roughly in sync as ``busy`` flips.
+
+    :param status: A ``session.status`` value, e.g. ``"running"``.
+    :returns: ``"launching"`` / ``"in_progress"`` / ``"completed"`` /
+        ``"failed"``, or ``None`` for an unrecognized status (caller
+        omits the field).
+    """
+    if status == "launching":
+        return "launching"
+    if status in ("running", "waiting"):
+        return "in_progress"
+    if status == "idle":
+        return "completed"
+    if status == "failed":
+        return "failed"
+    return None
+
+
+def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, str]:
+    """
+    Coerce a turn-failure ``error`` dict into a ``{code, message}`` shape.
+
+    The ``error`` dicts passed to :func:`_on_proxy_stream_end` vary by
+    call site: harness failures carry ``{"code": "...", "message":
+    "..."}``, older producers sometimes carry ``"type"`` instead, and a
+    few call sites carry only ``{"status": <http status>}``.
+    The wire ``SessionStatusEvent.error`` field (``ErrorDetail``)
+    requires both ``code`` and ``message``, so this normalizes every
+    shape into one the schema accepts, never raising on a missing key.
+    The result is what gets published on the ``failed`` status event
+    and ultimately rendered as the REPL's terminal error line.
+
+    :param error: Raw error dict from a ``_on_proxy_stream_end`` call,
+        e.g. ``{"message": "turn setup failed: ..."}`` or
+        ``{"status": 502}``.
+    :returns: A dict with ``code`` and ``message`` string keys, e.g.
+        ``{"code": "runner_error", "message": "turn setup failed: ..."}``.
+        A recognized provider session/usage limit that arrived in the generic
+        bucket is reclassified to ``code == "provider_limit"`` and gains a
+        ``resets_at`` key when the reset time was parseable. Falls back to a
+        generic message when none is present.
+    """
+    raw_message = error.get("message")
+    if isinstance(raw_message, str) and raw_message.strip():
+        message = raw_message
+    elif "status" in error:
+        message = f"turn failed (status {error['status']})"
+    else:
+        message = "turn failed"
+    raw_code = error.get("code")
+    if not isinstance(raw_code, str) or not raw_code:
+        raw_code = error.get("type")
+    code = raw_code if isinstance(raw_code, str) and raw_code else "runner_error"
+    result = {"code": code, "message": message}
+    # A provider session/usage limit arrives in the generic error bucket (no
+    # semantic code, so ``code`` is ``runner_error``/``executor_error``). Name it
+    # for what it is and surface the parsed reset time, so the UI can say
+    # "limit resets at 13:10 UTC" instead of a generic runner failure.
+    if code in ("runner_error", "executor_error"):
+        limit = classify_provider_limit(message)
+        if limit is not None:
+            result["code"] = PROVIDER_LIMIT_CODE
+            if limit.resets_at:
+                result["resets_at"] = limit.resets_at
+    return result
+
+
+def _truncate_child_preview(text: str) -> str:
+    """
+    Truncate a child message preview to the cap with an ellipsis.
+
+    Matches the server-side ``_latest_message_preview`` truncation so the
+    live runner-pushed preview and the snapshot preview look the same.
+
+    :param text: The child's latest assistant reply text.
+    :returns: ``text`` truncated to :data:`_CHILD_PREVIEW_MAX_CHARS` with
+        a trailing ellipsis when longer, else ``text`` unchanged.
+    """
+    if len(text) > _CHILD_PREVIEW_MAX_CHARS:
+        return text[:_CHILD_PREVIEW_MAX_CHARS].rstrip() + "…"
+    return text
+
+
+# Per-session timer registry. Keyed by session_id → {timer_id → Task}.
+_session_timers: dict[str, dict[str, asyncio.Task[None]]] = {}
+
+# The live app's orphaned-turn reconciler (see ``_reconcile_orphaned_turn`` in
+# :func:`create_runner_app`). Module-level so ``tool_dispatch`` can reconcile a
+# child this runner hosts before refusing a send as "still running".
+_orphan_reconciler: Callable[[str], bool] | None = None
+
+#: A stream-mode turn whose slot is bound but has produced no ``response.created``
+#: for this long, with no harness turn in flight, is an orphan (the AP request
+#: that drove it is gone). Generous: a slow spawn must not be swept mid-start.
+_ORPHAN_GRACE_S = 60.0
+
+#: How much of the child's last assistant text rides along with a failure
+#: receipt (dogfood 2026-09-03 P2-3: a failed Pi worker's intermediate output
+#: was discarded, so the parent could neither reuse nor judge it).
+_PARTIAL_OUTPUT_CAP = 6000
+
+#: Sub-agent supervision (dogfood 2026-09-03 P2-9): how often the runner sweeps
+#: its child work entries (orphan reconciliation), and after how long a
+#: still-running child earns one stall notice in the parent's inbox. ``0``
+#: disables the respective behaviour.
+_SUBAGENT_WATCHDOG_S = float(os.environ.get("OMNIGENT_SUBAGENT_WATCHDOG_S", "60") or 0)
+_SUBAGENT_STALL_S = float(os.environ.get("OMNIGENT_SUBAGENT_STALL_S", "5400") or 0)
+
+
+def reconcile_orphaned_turn(conv_id: str) -> bool:
+    """
+    Sweep *conv_id*'s turn slot if nothing alive owns it.
+
+    :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :returns: ``True`` if an orphaned turn was reconciled; ``False`` when the
+        slot is genuinely live, empty, or no runner app is installed.
+    """
+    if _orphan_reconciler is None:
+        return False
+    return _orphan_reconciler(conv_id)
+
+
+# Bounded auto-resume budget for a provider session/usage limit: after this
+# many waits the session fails terminally instead of waiting again, so a
+# persistently limited provider can never trap a session in an endless
+# wait→resume loop.
+_PROVIDER_LIMIT_MAX_RESUME_ATTEMPTS = 3
+
+
+def _provider_limit_timer_id(conv_id: str) -> str:
+    """
+    Timer id under which a session's provider-limit resume is registered.
+
+    :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :returns: e.g. ``"provider-limit-resume-conv_abc123"``.
+    """
+    return f"provider-limit-resume-{conv_id}"
+
+
+def _has_live_async_tasks(
+    session_async_tasks: Mapping[
+        str,
+        Mapping[str, tuple[asyncio.Task[object], asyncio.Event]],
+    ],
+) -> bool:
+    """Return whether an async-tool registry contains unfinished work."""
+    return any(
+        not task.done()
+        for handles in session_async_tasks.values()
+        for task, _cancel_event in handles.values()
+    )
+
+
+def register_timer(
+    session_id: str,
+    timer_id: str,
+    task: asyncio.Task[None],
+) -> None:
+    """
+    Register an active timer task for a session.
+
+    :param session_id: Session the timer belongs to.
+    :param timer_id: Timer identifier, e.g. ``"timer_a1b2..."``.
+    :param task: The asyncio.Task running the timer loop.
+    """
+    _session_timers.setdefault(session_id, {})[timer_id] = task
+
+
+def unregister_timer(session_id: str, timer_id: str) -> None:
+    """
+    Remove a timer from the registry on completion or cancel.
+
+    :param session_id: Session the timer belongs to.
+    :param timer_id: Timer to remove.
+    """
+    timers = _session_timers.get(session_id)
+    if timers is not None:
+        timers.pop(timer_id, None)
+
+
+def cancel_timer(session_id: str, timer_id: str) -> bool:
+    """
+    Cancel a timer by ID.
+
+    :param session_id: Session the timer belongs to.
+    :param timer_id: Timer to cancel.
+    :returns: True if found and cancelled, False otherwise.
+    """
+    timers = _session_timers.get(session_id)
+    if timers is None:
+        return False
+    task = timers.pop(timer_id, None)
+    if task is None or task.done():
+        return False
+    task.cancel()
+    return True
+
+
+# Module-level ref to _session_agent_ids. Populated inside
+# create_runner_app; read by tool_dispatch._execute_subagent_tool.
+_session_agent_ids_ref: dict[str, str] = {}
+
+# Module-level ref to _session_histories. Populated inside
+# create_runner_app; used by tests to inspect in-memory history.
+_session_histories_ref: dict[str, list[_JsonObject]] = {}
+
+# Module-level ref to _session_event_queues. Populated inside
+# create_runner_app; used by tests to inspect the queue an SSE
+# subscriber would have read (events published synchronously by
+# ``_publish_event`` are visible by the time the producer's await
+# call returns, so tests don't need to subscribe to the HTTP
+# ``/stream`` endpoint just to assert on emitted events).
+_session_event_queues_ref: dict[str, asyncio.Queue[_JsonObject | None]] = {}
+
+# Module-level ref to _session_inboxes. Populated inside create_runner_app;
+# used by the sub-agent work registry to deliver completions to the parent.
+_session_inboxes_ref: dict[str, asyncio.Queue[_JsonObject]] = {}
+
+
+def get_session_agent_id(session_id: str) -> str | None:
+    """
+    Return the durable agent_id for a session.
+
+    :param session_id: Session/conversation ID, e.g.
+        ``"conv_abc123"``.
+    :returns: The agent_id, or ``None`` if not found.
+    """
+    return _session_agent_ids_ref.get(session_id)
+
+
+# How long a session's discovered skills stay cached before the runner
+# re-walks the filesystem. Short enough that a skill or plugin installed
+# mid-session surfaces in the composer menu without a session restart, long
+# enough to collapse the bursty menu-open + per-invocation resolve calls onto
+# a single walk. Module-level so it can be tuned/patched in one place.
+_SESSION_SKILLS_CACHE_TTL_SECONDS = 60.0
+_SESSION_INIT_ENVELOPE_TTL_SECONDS = 60.0
+
+
+class _BodyRequest:
+    """Minimal stand-in for a Starlette ``Request`` exposing only ``json()``.
+
+    Lets internal callers reuse a route handler that consumes the request
+    solely for its JSON body (e.g. ``create_session_terminal``) without
+    constructing a real ASGI ``Request``. Not a general Request substitute.
+    """
+
+    def __init__(self, body: _JsonObject) -> None:
+        self._body = body
+
+    async def json(self) -> _JsonObject:
+        return self._body
+
+
+def create_runner_app(
+    *,
+    process_manager: HarnessProcessManager | None = None,
+    spec_resolver: SpecResolver | None = None,
+    server_client: httpx.AsyncClient,
+    terminal_registry: TerminalRegistry | None = None,
+    resource_registry: SessionResourceRegistry | None = None,
+    runner_workspace: Path | None = None,
+    per_session_workspace: bool = True,
+    mcp_manager: RunnerMcpManager | None = None,
+    auth_token: str | None = None,
+    auth_token_factory: Callable[[], str | None] | None = None,
+    provider_limit_state_path: Path | None = None,
+) -> FastAPI:
+    """Build a fresh runner FastAPI app.
+
+    :param process_manager: Pre-started HarnessProcessManager.
+        ``None`` → scaffold mode (501 stubs).
+    :param spec_resolver: Async callback ``(agent_id) -> AgentSpec | None``.
+        For in-process: wraps the server's agent cache.
+        For out-of-process: wraps HTTP fetch to GET /v1/agents/{id}/contents.
+        ``None`` → runner falls back to body-supplied hints (test path).
+    :param server_client: httpx.AsyncClient pointed at the AP
+        server's public API. Used by the runner for
+        elicitation/approval forwarding.
+        In-process: pointed at the Omnigent ASGI app.
+        Out-of-process: pointed at the server's HTTP URL.
+    :param terminal_registry: TerminalRegistry instance for
+        runner-local terminal tool dispatch (Phase 2).
+        ``None`` → terminal tools relay upstream.
+    :param runner_workspace: Optional local workspace path passed
+        by the CLI when the runner owns filesystem tools for a
+        remote app server session.
+    :param per_session_workspace: ``True`` (default) isolates each
+        session under a subdirectory of *runner_workspace*.
+        Single-user CLI runners pass ``False`` so the agent sees the
+        project root. No effect when *runner_workspace* is ``None``.
+    :param mcp_manager: Optional :class:`RunnerMcpManager` owning
+        this runner's MCP pool. ``None`` skips MCP injection
+        (test path).
+    :param provider_limit_state_path: Where provider-limit waits are persisted
+        across runner restarts (see :mod:`omnigent.runner.provider_limit_state`);
+        ``None`` → the data-dir default.
+    :param auth_token: Optional bearer token that callers must
+        present in the ``Authorization`` header.  When set, every
+        request except ``GET /health`` is rejected with 401 if
+        the token is missing or wrong.  ``None``
+        disables auth (in-process / test path).
+    :param auth_token_factory: Refresh-capable server bearer factory owned by
+        the runner process. Native terminal helpers reuse it instead of
+        resolving host credentials again for every terminal launch.
+    """
+    import hmac
+
+    app = FastAPI(title="omnigent-runner")
+
+    from omnigent.runtime import telemetry
+
+    telemetry.instrument_fastapi_app(app)
+
+    if auth_token is not None:
+        _expected_token = auth_token
+
+        @app.middleware("http")
+        async def _runner_auth_middleware(
+            request: Request,
+            call_next: Callable[[Request], Awaitable[Response]],
+        ) -> Response:
+            if request.url.path == "/health":
+                return await call_next(request)
+            client = request.scope.get("client")
+            if client is not None and client[0] == "tunnel":
+                return await call_next(request)
+            auth_header = request.headers.get("authorization", "")
+            if auth_header.startswith("Bearer "):
+                provided = auth_header[7:]
+            else:
+                provided = ""
+            if not provided or not hmac.compare_digest(provided, _expected_token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Invalid or missing runner auth token"},
+                )
+            return await call_next(request)
+
+    if terminal_registry is not None:
+        from omnigent.runtime import _globals as _rt_globals
+
+        _rt_globals._terminal_registry = terminal_registry
+
+    _version_cache: dict[str, int] = {}  # conversation_id → last seen agent_version
+    _spec_cache: dict[str, _SpecEntry] = {}  # agent_id → cached AgentSpec for terminal tools
+    _resp_to_conv: dict[str, str] = {}  # harness response_id → conversation_id
+    _live_response_id: dict[str, str] = {}
+    app.state.live_response_id = _live_response_id
+    _session_start_cache: dict[str, float] = {}  # session_id → registered start time
+    _session_spec_cache: dict[str, _SpecEntry | None] = {}  # session_id → session AgentSpec
+    # session_id → the harness the session actually runs, when it differs from
+    # the spec's. Smart Routing pins a routed child's harness on the
+    # conversation and forwards it as ``harness_override``; without this record
+    # every spec-derived read (native-vs-SDK checks above all) still answers
+    # with the harness the spec declared, which a routed session is not on.
+    _session_harness_overrides: dict[str, str] = {}
+    _session_snapshot_cache: dict[str, _SessionSnapshot] = {}  # session_id → snapshot
+    _session_snapshot_locks: dict[str, asyncio.Lock] = {}  # session_id → snapshot fetch lock
+    _session_spec_locks: dict[str, asyncio.Lock] = {}  # session_id → spec resolution lock
+    _session_init_tasks: dict[tuple[str, str, str | None], asyncio.Task[JSONResponse]] = {}
+    _session_init_envelopes: dict[str, tuple[float, RunnerSessionInitEnvelope]] = {}
+    # session_id → canonical reasoning effort, seeded from the session-init
+    # snapshot and updated by ``effort_change``. In-process harnesses learn the
+    # effort only from the forwarded turn body, which is built field by field.
+    _session_reasoning_effort: dict[str, str] = {}
+    _session_skills_cache: dict[str, tuple[float, list[SkillSpec]]] = {}
+    _session_workspace_cache: dict[str, str | None] = {}  # session_id → workspace path
+    _session_cursor_model_names: dict[str, dict[str, str]] = {}
+    _session_claude_launch_configs: dict[str, ClaudeNativeUcodeConfig | None] = {}
+    _session_claude_launch_config_tasks: dict[
+        str, asyncio.Task[ClaudeNativeUcodeConfig | None]
+    ] = {}
+
+    async def _resolve_session_claude_launch_config(
+        session_id: str,
+    ) -> ClaudeNativeUcodeConfig | None:
+        if session_id in _session_claude_launch_configs:
+            return _session_claude_launch_configs[session_id]
+        task = _session_claude_launch_config_tasks.get(session_id)
+        if task is None:
+            from omnigent.claude_native import resolve_native_claude_config
+
+            async def _load() -> ClaudeNativeUcodeConfig | None:
+                spec = await _resolve_session_agent_spec(session_id)
+                config = await asyncio.to_thread(resolve_native_claude_config, spec=spec)
+                _session_claude_launch_configs[session_id] = config
+                return config
+
+            task = asyncio.create_task(_load())
+            _session_claude_launch_config_tasks[session_id] = task
+
+            def _forget_completed(
+                completed: asyncio.Task[ClaudeNativeUcodeConfig | None],
+                sid: str = session_id,
+            ) -> None:
+                if _session_claude_launch_config_tasks.get(sid) is completed:
+                    _session_claude_launch_config_tasks.pop(sid, None)
+
+            task.add_done_callback(_forget_completed)
+        return await asyncio.shield(task)
+
+    def _drop_session_claude_launch_config(session_id: str) -> None:
+        _session_claude_launch_configs.pop(session_id, None)
+        task = _session_claude_launch_config_tasks.pop(session_id, None)
+        if task is not None:
+            task.cancel()
+
+    _session_agent_ids = _session_agent_ids_ref  # shared with module-level get_session_agent_id
+    _session_sub_agent_names: dict[str, str] = {}
+    # Tracks whether the sub-agent was successfully resolved on session create.
+    # True = child spec is cached; False = parent kept as fallback after miss.
+    # Absent = session has no sub_agent_name or create has not completed.
+    _session_sub_agent_resolved: dict[str, bool] = {}
+    # Per-conversation set of (harness, InstructionDelivery) pairs already
+    # warned about. Keyed by conversation so a session that switches harnesses
+    # warns again for the new pair rather than inheriting the old one's silence.
+    _instruction_delivery_warned: dict[str, set[tuple[str, InstructionDelivery]]] = {}
+    _session_tool_schemas: dict[str, list[_JsonObject]] = {}  # session_id → cached tool schemas
+    _session_tool_spec_entries: dict[str, _SpecEntry | None] = {}
+    _session_mcp_spec_hash: dict[str, str] = {}  # session_id → last MCP spec hash
+    _session_mcp_tool_names: dict[str, set[str]] = {}
+    _session_comment_relays: dict[str, _CommentRelayBinding] = {}
+    # Decoupled native terminals do not run through ExecutorAdapter. Keep the
+    # same framework-owned lifecycle at the shared runner proxy/relay boundary.
+    _session_autonomous_lifecycles: dict[str, AutonomousLifecycleState] = {}
+    _session_native_verification: dict[str, SoloVerificationState | None] = {}
+    # Request-supplied mutating tools execute outside the runner. Correlate the
+    # relayed action with the later tool_result so successful caller-side work
+    # advances the same lifecycle generation as runner-local mutations.
+    _session_pending_client_mutations: dict[str, dict[str, tuple[str, _JsonObject]]] = {}
+    # A harness can echo a completed call/output after the runner or caller has
+    # taken ownership of its result. Suppress that echo by call id so a single
+    # mutation cannot advance the lifecycle twice.
+    _session_lifecycle_echo_suppressions: dict[str, set[str]] = {}
+    app.state.autonomous_lifecycles = _session_autonomous_lifecycles
+    app.state.pending_client_mutations = _session_pending_client_mutations
+
+    def _activate_native_lifecycle(
+        session_id: str,
+        schemas: list[_JsonObject],
+    ) -> AutonomousLifecycleState | None:
+        candidate = AutonomousLifecycleState.from_tool_schemas(schemas)
+        current = _session_autonomous_lifecycles.get(session_id)
+        if candidate is None:
+            return current
+        if current is None or current.ready_for_new_task:
+            current = candidate
+            _session_autonomous_lifecycles[session_id] = current
+            _session_native_verification[session_id] = SoloVerificationState.from_environment()
+        return current
+
+    def _native_lifecycle_preflight(
+        session_id: str,
+        tool_name: str,
+        arguments: _JsonObject,
+    ) -> dict[str, str] | None:
+        lifecycle = _session_autonomous_lifecycles.get(session_id)
+        if lifecycle is None:
+            return None
+        verification = _session_native_verification.get(session_id)
+        return lifecycle.preflight(
+            tool_name,
+            arguments,
+            verification_pending=(verification is not None and verification.requires_verification),
+        )
+
+    def _record_native_lifecycle_result(
+        session_id: str,
+        tool_name: str,
+        arguments: _JsonObject,
+        result: object,
+    ) -> None:
+        lifecycle = _session_autonomous_lifecycles.get(session_id)
+        if lifecycle is None:
+            return
+        transition = lifecycle.record_tool_result(
+            tool_name,
+            arguments,
+            _decode_framework_object(result),
+        )
+        verification = _session_native_verification.get(session_id)
+        if verification is not None and transition in {"mutated", "recovered"}:
+            verification.record_mutation()
+
+    def _clear_effective_session_tools(session_id: str) -> None:
+        """Drop every cache derived from one session's tool materialization."""
+        _session_tool_schemas.pop(session_id, None)
+        _session_tool_spec_entries.pop(session_id, None)
+        _session_mcp_spec_hash.pop(session_id, None)
+        _session_mcp_tool_names.pop(session_id, None)
+
+    async def _ensure_effective_session_tools(
+        session_id: str,
+        spec_entry: _SpecEntry | None,
+    ) -> list[_JsonObject]:
+        """Materialize the same framework-owned tool surface for every turn path."""
+        spec = _unwrap_spec_entry(spec_entry)
+        source_changed = (
+            session_id not in _session_tool_spec_entries
+            or _session_tool_spec_entries[session_id] is not spec_entry
+        )
+        empty_for_resolved_spec = spec is not None and not _session_tool_schemas.get(session_id)
+        if session_id not in _session_tool_schemas or source_changed or empty_for_resolved_spec:
+            from omnigent.runner.capability_surface import materialize_capabilities
+
+            try:
+                all_tools = materialize_capabilities(
+                    spec, workdir=_resolved_workdir_for_spec(spec_entry, runner_workspace)
+                )
+            except RuntimeError:
+                _clear_effective_session_tools(session_id)
+                raise
+            _session_tool_schemas[session_id] = all_tools
+            _session_tool_spec_entries[session_id] = spec_entry
+            if source_changed:
+                _session_mcp_spec_hash.pop(session_id, None)
+                _session_mcp_tool_names.pop(session_id, None)
+
+        if spec is not None and spec.mcp_servers:
+            from omnigent.runner.mcp_manager import compute_spec_hash
+
+            mcp_hash = compute_spec_hash(list(spec.mcp_servers))
+            if mcp_hash != _session_mcp_spec_hash.get(session_id):
+                mcp_proxy = ProxyMcpManager(session_id, server_client)
+                try:
+                    mcp_result = await mcp_proxy.schemas_for(spec)
+                    previous_mcp_names = _session_mcp_tool_names.get(session_id, set())
+                    builtin_tools = [
+                        tool
+                        for tool in _session_tool_schemas.get(session_id, [])
+                        if not (
+                            isinstance(tool, dict)
+                            and _schema_tool_name(tool) in previous_mcp_names
+                        )
+                    ]
+                    mcp_schema_names = {
+                        name
+                        for schema in mcp_result.schemas
+                        if isinstance(schema, dict)
+                        and isinstance((name := _schema_tool_name(schema)), str)
+                    }
+                    reserved_mcp_names = {
+                        name
+                        for name in set(mcp_result.tool_names) | mcp_schema_names
+                        if is_framework_capability_tool_name(name)
+                    }
+                    safe_mcp_schemas = [
+                        schema
+                        for schema in mcp_result.schemas
+                        if not (
+                            isinstance(schema, dict)
+                            and isinstance((name := _schema_tool_name(schema)), str)
+                            and is_framework_capability_tool_name(name)
+                        )
+                    ]
+                    safe_mcp_names = set(mcp_result.tool_names) - reserved_mcp_names
+                    if reserved_mcp_names:
+                        _logger.error(
+                            "Runner MCP schemas attempted to shadow framework capabilities "
+                            "for %s: %s",
+                            session_id,
+                            sorted(reserved_mcp_names),
+                            extra={"session_id": session_id},
+                        )
+                    if not mcp_result.failures or safe_mcp_schemas or not previous_mcp_names:
+                        _session_tool_schemas[session_id] = builtin_tools + safe_mcp_schemas
+                        _session_mcp_tool_names[session_id] = safe_mcp_names
+                    if mcp_result.failures:
+                        # A partial/empty tools/list is not a stable materialization.
+                        # Keep any last-known-good advertised surface, but retry next
+                        # turn instead of pinning the transient failure by spec hash.
+                        _session_mcp_spec_hash.pop(session_id, None)
+                        for server_name, error in mcp_result.failures.items():
+                            _logger.warning(
+                                "runner MCP %r unavailable for session %s: %s",
+                                server_name,
+                                session_id,
+                                error,
+                                extra={"session_id": session_id},
+                            )
+                    elif not reserved_mcp_names:
+                        _session_mcp_spec_hash[session_id] = mcp_hash
+                except (httpx.HTTPError, RuntimeError, ValueError):
+                    _logger.warning(
+                        "MCP schema resolution failed for %s",
+                        session_id,
+                        exc_info=True,
+                        extra={"session_id": session_id},
+                    )
+        else:
+            _session_mcp_spec_hash.pop(session_id, None)
+            previous_mcp_names = _session_mcp_tool_names.pop(session_id, set())
+            if previous_mcp_names:
+                _session_tool_schemas[session_id] = [
+                    tool
+                    for tool in _session_tool_schemas.get(session_id, [])
+                    if not (
+                        isinstance(tool, dict) and _schema_tool_name(tool) in previous_mcp_names
+                    )
+                ]
+
+        return list(_session_tool_schemas.get(session_id, []))
+
+    # Process-lifetime monotonic fill-generation counter per session id.
+    # Incremented (never popped) at delete_session so a fill parked across a
+    # delete→recreate of the same id sees a changed generation and discards its
+    # result instead of publishing stale data into the new session.
+    _session_cache_generations: dict[str, int] = {}
+
+    def _session_cache_generation(session_id: str) -> int:
+        """Return (and materialize) the generation a cache fill starts under."""
+        return _session_cache_generations.setdefault(session_id, 0)
+
+    def _session_cache_generation_is_current(session_id: str, generation: int) -> bool:
+        """True only when the captured generation still matches — fill may write."""
+        return _session_cache_generations.get(session_id, 0) == generation
+
+    _codex_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _pi_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _opencode_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _cursor_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _kiro_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _goose_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _qwen_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _kimi_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _hermes_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _claude_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _antigravity_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    app.state.antigravity_terminal_ensure_locks = _antigravity_terminal_ensure_locks
+    _repl_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _active_turns: dict[str, asyncio.Task[None] | None] = {}
+    app.state.active_turns = _active_turns
+    _native_pane_status: dict[str, str] = {}
+    app.state.native_pane_status = _native_pane_status
+    # Detached watchers answering a /model confirm dialog that pops after
+    # the active turn settles (a mid-turn switch queues in the composer).
+    _model_dialog_watchers: set[asyncio.Task[None]] = set()
+    _session_message_buffers: dict[str, list[dict[str, Any]]] = {}
+    app.state.session_message_buffers = _session_message_buffers
+    _author_attribution_sessions: set[str] = set()
+    _ingest_next_seq: dict[str, int] = {}
+    _ingest_now_serving: dict[str, int] = {}
+    _ingest_cond: dict[str, asyncio.Condition] = {}
+    _interrupted_sessions: set[str] = set()
+    app.state.interrupted_sessions = _interrupted_sessions
+    # Desynced conversations; cleared when a fresh turn binds.
+    _desynced_sessions: set[str] = set()
+    app.state.desynced_sessions = _desynced_sessions
+    # Monotonic epoch stamped at each turn bind; lets recovery detect a replacement that ran
+    # and finished during a teardown await (slot empty, but epoch advanced).
+    _turn_epoch_seq = itertools.count(1)
+    _turn_bind_epoch: dict[str, int] = {}
+    app.state.turn_bind_epoch = _turn_bind_epoch
+    # When each slot was bound (monotonic), for the orphaned-turn grace period.
+    _turn_bound_at: dict[str, float] = {}
+    app.state.turn_bound_at = _turn_bound_at
+    # Epoch at which desync recovery claimed the terminal token; competing sites skip their
+    # ``idle`` only if the epoch still matches.
+    _desync_terminalized: dict[str, int] = {}
+    app.state.desync_terminalized = _desync_terminalized
+    _background_tasks: set[asyncio.Task[Any]] = set()
+    # Last turn body per session, captured at turn start so a provider-limit
+    # wait can re-drive the exact same turn once the limit resets.
+    _pending_turn_bodies: dict[str, _JsonObject] = {}
+    # Provider-limit auto-resume attempts per session; cleared on a clean turn
+    # completion so an unrelated later limit gets a fresh budget.
+    _provider_limit_attempts: dict[str, int] = {}
+    # Sessions this process is holding in ``waiting`` for a provider limit, with
+    # the normalized error to republish if the server loses its status cache.
+    _limit_waits_in_flight: dict[str, dict[str, str]] = {}
+    # Durable mirror of the waits (see omnigent.runner.provider_limit_state):
+    # loaded once so a restart can hold the session until its reset instead of
+    # letting crash-recovery hammer the still-limited provider, and so the
+    # attempt budget is honoured across processes.
+    _persisted_limit_waits: dict[str, PendingLimitWait] = load_pending_waits(
+        provider_limit_state_path
+    )
+    _subagent_wake_pending: set[str] = set()
+    _last_rewake_notice: dict[str, str] = {}
+    # Parents whose wake POST exhausted its bounded retries while their inbox
+    # still held a sub-agent result (typically: the server was down when the
+    # child finished). The catch-up scan re-attempts these on tunnel reconnect.
+    _stranded_wake_parents: set[str] = set()
+    # Single-flight holder for the paced stranded-wake retry loop, so
+    # back-to-back reconnects don't stack concurrent retry loops.
+    _stranded_wake_retry_task: list[asyncio.Task[None]] = []
+
+    _session_histories = _session_histories_ref
+    _last_server_item_id: dict[str, str] = {}
+    _session_event_queues = _session_event_queues_ref
+    app.state.session_event_queues = _session_event_queues
+    _session_inboxes = _session_inboxes_ref
+    _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
+
+    def _has_active_work() -> bool:
+        if _active_turns:
+            return True
+        if _has_live_async_tasks(_session_async_tasks):
+            return True
+        for timers in _session_timers.values():
+            for timer_task in timers.values():
+                if not timer_task.done():
+                    return True
+        if pending_approvals.has_any_pending():
+            return True
+        if process_manager is not None:
+            session_ids = set(_session_start_cache) | set(_session_agent_ids)
+            if any(process_manager.has_active_turn(session_id) for session_id in session_ids):
+                return True
+        return False
+
+    app.state.has_active_work = _has_active_work
+
+    def _drain_session_streams() -> None:
+        for queue in list(_session_event_queues.values()):
+            queue.put_nowait(None)
+
+    app.state.drain_session_streams = _drain_session_streams
+
+    def _publish_event(session_id: str, event: Mapping[str, object]) -> None:
+        event_body = cast(_JsonObject, event)
+        queue = _session_event_queues.get(session_id)
+        if queue is None:
+            queue = asyncio.Queue()
+            _session_event_queues[session_id] = queue
+        queue.put_nowait(event_body)
+        if event_body.get("type") == "session.status":
+            _status_value = event_body.get("status")
+            if isinstance(_status_value, str):
+                _native_pane_status[session_id] = _status_value
+        _fan_out_child_delta_to_parent(session_id, event_body)
+
+    def _child_preview_from_status(
+        session_id: str,
+        *,
+        latest_assistant_text: str | None = None,
+        allow_history_preview_fallback: bool = True,
+    ) -> str | None:
+        if latest_assistant_text is not None:
+            reply_source = latest_assistant_text
+        elif allow_history_preview_fallback:
+            reply_source = _extract_last_assistant_text(session_id)
+        else:
+            return None
+        reply = reply_source.strip()
+        if not reply:
+            return None
+        return _truncate_child_preview(reply)
+
+    def _child_status_body(
+        session_id: str,
+        meta: _ChildParentMeta,
+        status: str | None,
+        *,
+        error: dict[str, str] | None = None,
+        include_error: bool = False,
+    ) -> _JsonObject:
+        busy = status in ("running", "waiting")
+        child: _JsonObject = {
+            "id": session_id,
+            "title": meta.title,
+            "tool": meta.tool,
+            "session_name": meta.session_name,
+            "busy": busy,
+            "current_task_status": _session_status_to_task_status(status),
+        }
+        if include_error:
+            child["last_task_error"] = error
+        return child
+
+    def _child_error_from_status_event(
+        status: str | None,
+        event: _JsonObject,
+    ) -> dict[str, str] | None:
+        if status != "failed":
+            return None
+        raw_error = event.get("error")
+        if not isinstance(raw_error, dict):
+            return None
+        raw_code = raw_error.get("code")
+        raw_message = raw_error.get("message")
+        if not isinstance(raw_code, str) or not isinstance(raw_message, str):
+            return None
+        if not raw_code or not raw_message:
+            return None
+        return {"code": raw_code, "message": raw_message}
+
+    def _build_child_status_update(
+        session_id: str,
+        meta: _ChildParentMeta,
+        status: str | None,
+        *,
+        error: dict[str, str] | None = None,
+        latest_assistant_text: str | None = None,
+        allow_history_preview_fallback: bool = True,
+    ) -> _JsonObject | None:
+        if status in ("running", "waiting"):
+            mark_subagent_work_started(session_id)
+        busy = status in ("running", "waiting")
+        task_status = _session_status_to_task_status(status)
+        error_signature = (error["code"], error["message"]) if error is not None else None
+        include_error = status in ("running", "waiting") or error is not None
+        if (
+            meta.last_busy == busy
+            and meta.last_task_status == task_status
+            and meta.last_error == error_signature
+        ):
+            return None
+        meta.last_busy = busy
+        meta.last_task_status = task_status
+        meta.last_error = error_signature
+        child = _child_status_body(
+            session_id,
+            meta,
+            status,
+            error=error,
+            include_error=include_error,
+        )
+        if not busy:
+            preview = _child_preview_from_status(
+                session_id,
+                latest_assistant_text=latest_assistant_text,
+                allow_history_preview_fallback=allow_history_preview_fallback,
+            )
+            if preview is not None:
+                child["last_message_preview"] = preview
+        return {
+            "type": "session.child_session.updated",
+            "conversation_id": meta.parent_id,
+            "child_session_id": session_id,
+            "child": child,
+        }
+
+    def _fan_out_child_delta_to_parent(
+        session_id: str,
+        event: _JsonObject,
+        *,
+        latest_assistant_text: str | None = None,
+        allow_history_preview_fallback: bool = True,
+    ) -> None:
+        meta = _child_session_parents.get(session_id)
+        if meta is None:
+            return
+        evt_type = event.get("type")
+        if evt_type == "session.status":
+            raw_status = event.get("status")
+            status = raw_status if isinstance(raw_status, str) else None
+            child_update = _build_child_status_update(
+                session_id,
+                meta,
+                status,
+                error=_child_error_from_status_event(status, event),
+                latest_assistant_text=latest_assistant_text,
+                allow_history_preview_fallback=allow_history_preview_fallback,
+            )
+            if child_update is not None:
+                _publish_event(meta.parent_id, child_update)
+
+    if resource_registry is None:
+        resource_registry = SessionResourceRegistry(
+            terminal_registry=terminal_registry,
+            runner_workspace=runner_workspace,
+            per_session_workspace=per_session_workspace,
+        )
+    app.state.session_resource_registry = resource_registry
+
+    def _publish_terminal_activity(session_id: str, terminal_id: str) -> None:
+        if process_manager is not None:
+            process_manager.note_activity(session_id)
+        _publish_event(
+            session_id,
+            {
+                "type": "session.terminal.activity",
+                "session_id": session_id,
+                "terminal_id": terminal_id,
+            },
+        )
+
+    resource_registry.set_terminal_activity_publisher(_publish_terminal_activity)
+
+    def _publish_session_status(
+        session_id: str,
+        status: str,
+        blocked_on: str | None = None,
+    ) -> None:
+        event: dict[str, object] = {"type": "session.status", "status": status}
+        if blocked_on is not None:
+            event["blocked_on"] = blocked_on
+        _publish_event(session_id, event)
+
+    resource_registry.set_session_status_publisher(_publish_session_status)
+
+    def _format_terminal_command_for_failure(event: TerminalExitEvent) -> str:
+        if event.command is None:
+            return "unknown"
+        if event.args_count is None or event.args_count == 0:
+            return event.command
+        noun = "arg" if event.args_count == 1 else "args"
+        return (
+            f"{event.command} ({event.args_count} {noun}; "
+            "argv omitted because terminal args may contain secrets)"
+        )
+
+    def _format_required_terminal_exit_output(
+        event: TerminalExitEvent, diagnosis: FailureDiagnosis | None
+    ) -> str:
+        command = _format_terminal_command_for_failure(event)
+        cwd = event.cwd or "unknown"
+        parts: list[str] = []
+        if diagnosis is not None:
+            # Lead with the human interpretation so the failure reads clearly
+            # even before the raw diagnostics block.
+            parts.extend([diagnosis.title, "", diagnosis.cause])
+            if diagnosis.remediation:
+                parts.extend(["", f"Try this: {diagnosis.remediation}"])
+        else:
+            parts.append(
+                "Required terminal exited unexpectedly; the session runtime is no longer "
+                "available."
+            )
+        exited_with = (
+            f" (exited with status {event.exit_status})" if event.exit_status is not None else ""
+        )
+        parts.extend(
+            [
+                "",
+                "Terminal diagnostics:",
+                f"terminal: {event.terminal_name}:{event.session_key}",
+                f"command: {command}{exited_with}",
+                f"cwd: {cwd}",
+            ]
+        )
+        if event.last_output:
+            parts.extend(["", "Last captured terminal output:", event.last_output])
+        else:
+            parts.extend(
+                [
+                    "",
+                    "Last captured terminal output: unavailable. The process exited before "
+                    "Familiar Studio captured a pane snapshot.",
+                ]
+            )
+        return "\n".join(parts)
+
+    def _build_required_terminal_error(event: TerminalExitEvent) -> dict[str, str]:
+        """Build the structured ``session.status`` error for a required-terminal exit.
+
+        Always carries ``code`` + a fully-composed ``message`` (back-compat: the
+        REPL and older clients render it verbatim). When the failure is
+        recognized, also carries ``title`` / ``cause`` / ``remediation`` so the
+        web UI can render a friendly card instead of the raw enum + blob.
+        """
+        # Classify once; the message formatter reuses the same diagnosis.
+        diagnosis = classify_terminal_failure(
+            command=event.command,
+            exit_status=event.exit_status,
+            output=event.last_output,
+        )
+        message = _format_required_terminal_exit_output(event, diagnosis)
+        error: dict[str, str] = {"code": "required_terminal_exited", "message": message}
+        if diagnosis is not None:
+            error["title"] = diagnosis.title
+            error["cause"] = diagnosis.cause
+            if diagnosis.remediation:
+                error["remediation"] = diagnosis.remediation
+        return error
+
+    def _release_required_terminal_session(session_id: str) -> None:
+        if process_manager is None:
+            return
+
+        async def _release() -> None:
+            try:
+                await process_manager.release(session_id)
+            except Exception:
+                _logger.exception(
+                    "Failed to release harness subprocess after required terminal exit: "
+                    "session=%s",
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+
+        task = asyncio.create_task(
+            _release(),
+            name=f"required-terminal-release:{session_id}",
+        )
+        task.add_done_callback(_background_tasks.discard)
+        _background_tasks.add(task)
+
+    def _publish_terminal_exit(event: TerminalExitEvent) -> None:
+        _publish_event(
+            event.session_id,
+            {
+                "type": "session.resource.deleted",
+                "resource_id": event.terminal_id,
+                "resource_type": "terminal",
+                "session_id": event.session_id,
+            },
+        )
+        # Auxiliary terminals do not own the session control plane. In
+        # particular, losing Codex's streamable TUI must not cancel an active
+        # app-server turn; the native-terminal ensure path can recreate it.
+        if event.lifecycle != TerminalLifecycle.REQUIRED:
+            return
+
+        # A required terminal exit ends the session. Tear down any registered
+        # Codex app-server alongside it; this is a no-op for other harnesses.
+        _teardown_task = asyncio.create_task(
+            _native_runtime.teardown_codex_native_app_server(event.session_id)
+        )
+        _teardown_task.add_done_callback(_background_tasks.discard)
+        _background_tasks.add(_teardown_task)
+
+        if event.terminal_name in ("qwen", "antigravity") and event.session_key == "main":
+            _publish_event(event.session_id, {"type": "session.status", "status": "idle"})
+            _release_required_terminal_session(event.session_id)
+            return
+
+        if event.session_was_idle:
+            _release_required_terminal_session(event.session_id)
+            return
+
+        error = _build_required_terminal_error(event)
+        _logger.error(
+            "required terminal %s exited; failing turn for %s: %s",
+            event.terminal_name,
+            event.session_id,
+            error.get("message"),
+            extra={"session_id": event.session_id},
+        )
+        _publish_event(
+            event.session_id,
+            {
+                "type": "session.status",
+                "status": "failed",
+                "error": error,
+            },
+        )
+        _mark_subagent_terminal_and_wake(
+            event.session_id,
+            status="failed",
+            output=error["message"],
+        )
+        _release_required_terminal_session(event.session_id)
+
+    resource_registry.set_terminal_exit_publisher(_publish_terminal_exit)
+
+    from omnigent.runtime.filesystem_registry import (
+        FilesystemRegistry,
+        create_filesystem_registry,
+    )
+
+    if runner_workspace is not None:
+        filesystem_registry = create_filesystem_registry(watch_path=runner_workspace)
+        filesystem_registry.start()
+    else:
+        filesystem_registry = None
+    app.state.filesystem_registry = filesystem_registry
+
+    _session_fs_registries: dict[str, FilesystemRegistry] = {}
+
+    async def _session_snapshot(session_id: str) -> _SessionSnapshot:
+        cached = _session_snapshot_cache.get(session_id)
+        if cached is not None:
+            return cached
+        lock = _session_snapshot_locks.setdefault(session_id, asyncio.Lock())
+        generation = _session_cache_generation(session_id)
+        async with lock:
+            cached = _session_snapshot_cache.get(session_id)
+            if cached is not None:
+                return cached
+            status_code: int | None = None
+            payload_valid = False
+            created_at: float | None = None
+            workspace: str | None = None
+            agent_id: str | None = None
+            sub_agent_name: str | None = None
+            parent_session_id: str | None = None
+            agent_name: str | None = None
+            try:
+                resp = await server_client.get(f"/v1/sessions/{session_id}")
+                status_code = resp.status_code
+                if resp.status_code == 200:
+                    body = resp.json()
+                    if not isinstance(body, dict):
+                        raise ValueError("session snapshot payload must be an object")
+                    raw_created = body.get("created_at")
+                    if raw_created is not None:
+                        created_at = float(raw_created)
+                    workspace = body.get("workspace")
+                    raw_agent_id = body.get("agent_id")
+                    if isinstance(raw_agent_id, str) and raw_agent_id:
+                        agent_id = raw_agent_id
+                    raw_sub_agent = body.get("sub_agent_name")
+                    if isinstance(raw_sub_agent, str) and raw_sub_agent:
+                        sub_agent_name = raw_sub_agent
+                    raw_parent = body.get("parent_session_id")
+                    if isinstance(raw_parent, str) and raw_parent:
+                        parent_session_id = raw_parent
+                    raw_agent_name = body.get("agent_name")
+                    if isinstance(raw_agent_name, str) and raw_agent_name:
+                        agent_name = raw_agent_name
+                    payload_valid = True
+            except Exception:  # noqa: BLE001 — best-effort; created_at falls back to wall time
+                pass
+            snapshot = _SessionSnapshot(
+                ok=status_code == 200 and payload_valid,
+                status_code=status_code,
+                created_at=created_at if created_at is not None else time.time(),
+                workspace=workspace,
+                agent_id=agent_id,
+                sub_agent_name=sub_agent_name,
+                parent_session_id=parent_session_id,
+                agent_name=agent_name,
+            )
+            if snapshot.ok and snapshot.agent_id is not None:
+                if _session_cache_generation_is_current(session_id, generation):
+                    _session_snapshot_cache[session_id] = snapshot
+            return snapshot
+
+    async def _session_workspace_value(session_id: str) -> str | None:
+        if session_id not in _session_workspace_cache:
+            generation = _session_cache_generation(session_id)
+            snapshot = await _session_snapshot(session_id)
+            # A failed fetch carries no workspace. Memoizing its ``None``
+            # would pin the session to the global workspace for its lifetime.
+            if not snapshot.ok:
+                return None
+            if _session_cache_generation_is_current(session_id, generation):
+                _session_workspace_cache[session_id] = snapshot.workspace
+        return _session_workspace_cache.get(session_id)
+
+    async def _session_runtime_cwd(session_id: str) -> Path | None:
+        workspace = await _session_workspace_value(session_id)
+        if workspace and workspace.strip():
+            return Path(workspace.strip()).expanduser().resolve()
+        return runner_workspace.resolve() if runner_workspace is not None else None
+
+    async def _ensure_child_workspace_binding(session_id: str) -> None:
+        """
+        Restore a child's runner-local ``sys_os_*`` cwd binding from its row.
+
+        The binding map (``bind_session_workspace``) is process-local: it is
+        written when this runner creates a child with ``args.workspace`` and
+        lost on restart. The harness cwd survives a restart because
+        :func:`_session_runtime_cwd` re-derives it from the session row, so a
+        worker dispatched into its own worktree would otherwise run its
+        harness in the worktree while its bridged shell ran in the
+        orchestrator's checkout. Only sessions with a parent are bound: a root
+        session's row workspace is the runner workspace itself.
+
+        :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        """
+        from omnigent.runner.tool_dispatch import (
+            bind_session_workspace,
+            session_workspace_binding,
+        )
+
+        if session_workspace_binding(session_id) is not None:
+            return
+        snapshot = await _session_snapshot(session_id)
+        if not snapshot.ok or not snapshot.parent_session_id:
+            return
+        workspace = snapshot.workspace
+        if not isinstance(workspace, str) or not workspace.strip():
+            return
+        bind_session_workspace(session_id, str(Path(workspace.strip()).expanduser().resolve()))
+
+    async def _load_legacy_session_init_context() -> _SessionInitContext:
+        await _get_server_version(server_client)
+        return _SessionInitContext(envelope=None)
+
+    def _load_envelope_session_init_context(
+        envelope: RunnerSessionInitEnvelope,
+        *,
+        session_id: str,
+        agent_id: str,
+    ) -> _SessionInitContext:
+        if envelope.session_id != session_id or envelope.agent_id != agent_id:
+            raise ValueError("session initialization envelope identity mismatch")
+
+        global _server_version
+        _server_version = envelope.server_version
+        snapshot = envelope.snapshot
+        _session_snapshot_cache[session_id] = _SessionSnapshot(
+            ok=True,
+            status_code=200,
+            created_at=float(snapshot.created_at),
+            workspace=snapshot.workspace,
+            agent_id=agent_id,
+            sub_agent_name=envelope.sub_agent_name,
+            parent_session_id=snapshot.parent_session_id,
+        )
+        _session_start_cache[session_id] = float(snapshot.created_at)
+        _session_workspace_cache[session_id] = snapshot.workspace
+        if envelope.sub_agent_name:
+            _session_sub_agent_names[session_id] = envelope.sub_agent_name
+        if snapshot.reasoning_effort:
+            _session_reasoning_effort[session_id] = snapshot.reasoning_effort
+        _session_init_envelopes[session_id] = (time.monotonic(), envelope)
+        return _SessionInitContext(envelope=envelope)
+
+    def _fresh_session_init_envelope(session_id: str) -> RunnerSessionInitEnvelope | None:
+        cached = _session_init_envelopes.get(session_id)
+        if cached is None:
+            return None
+        cached_at, envelope = cached
+        if time.monotonic() - cached_at <= _SESSION_INIT_ENVELOPE_TTL_SECONDS:
+            return envelope
+        _session_init_envelopes.pop(session_id, None)
+        return None
+
+    async def _load_session_init_context(
+        body: _JsonObject,
+        *,
+        session_id: str,
+        agent_id: str,
+    ) -> _SessionInitContext:
+        envelope = parse_runner_session_init_envelope(body)
+        if envelope is None:
+            return await _load_legacy_session_init_context()
+        body_sub_agent = body.get("sub_agent_name")
+        if envelope.sub_agent_name != (
+            body_sub_agent if isinstance(body_sub_agent, str) else None
+        ):
+            raise ValueError("session initialization envelope sub-agent mismatch")
+        return _load_envelope_session_init_context(
+            envelope,
+            session_id=session_id,
+            agent_id=agent_id,
+        )
+
+    async def _resolve_session_fs_registry(
+        session_id: str,
+    ) -> FilesystemRegistry | None:
+        if session_id in _session_fs_registries:
+            return _session_fs_registries[session_id]
+
+        session_workspace = await _session_workspace_value(session_id)
+        if session_workspace is None:
+            return filesystem_registry
+
+        session_ws_path = Path(session_workspace).resolve()
+        runner_ws_resolved = runner_workspace.resolve() if runner_workspace is not None else None
+        if runner_ws_resolved is not None and session_ws_path == runner_ws_resolved:
+            return filesystem_registry
+
+        registry = create_filesystem_registry(watch_path=session_ws_path)
+        registry.start()
+        _session_fs_registries[session_id] = registry
+        return registry
+
+    from omnigent.entities.environment_filesystem import (
+        FilesystemEntry,
+        ResourceError,
+    )
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_omnigent_error(
+        request: Request,
+        exc: OmnigentError,
+    ) -> JSONResponse:
+        del request
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"error": {"code": exc.code, "message": exc.message}},
+        )
+
+    @app.exception_handler(ValueError)
+    async def _handle_value_error(
+        request: Request,
+        exc: ValueError,
+    ) -> JSONResponse:
+        del request
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "code": "invalid_input",
+                    "message": str(exc),
+                },
+            },
+        )
+
+    @app.exception_handler(ResourceError)
+    async def _handle_resource_error(
+        request: Request,
+        exc: ResourceError,
+    ) -> JSONResponse:
+        del request
+        from omnigent.entities.environment_filesystem import (
+            DirectoryNotEmpty,
+            FilesystemPathNotFound,
+            FileTooLarge,
+            InvalidPath,
+            PathUnreachable,
+            UnsupportedMediaType,
+        )
+
+        status = 500
+        error: dict[str, object] = {"code": exc.code, "message": exc.message}
+        if isinstance(exc, FilesystemPathNotFound):
+            status = 404
+        elif isinstance(exc, PathUnreachable):
+            # 403, not 400: the path is well-formed, the caller just may not
+            # see it. Carries the reachable roots so a UI can say what IS
+            # available without a second round trip.
+            status = 403
+            error["reachable_roots"] = exc.reachable_roots
+        elif isinstance(exc, InvalidPath):
+            status = 400
+        elif isinstance(exc, DirectoryNotEmpty):
+            status = 409
+        elif isinstance(exc, FileTooLarge):
+            status = 413
+        elif isinstance(exc, UnsupportedMediaType):
+            status = 415
+        return JSONResponse(
+            status_code=status,
+            content={"error": error},
+        )
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post(
+        "/v1/sessions/{conversation_id}/background-title",
+        response_model=BackgroundSessionTitleResponse,
+    )
+    async def generate_background_session_title(
+        conversation_id: str,
+        body: BackgroundSessionTitleRequest,
+    ) -> BackgroundSessionTitleResponse | JSONResponse:
+        if process_manager is None:
+            return JSONResponse(
+                status_code=501,
+                content={
+                    "error": "not_implemented",
+                    "detail": "Background titles require a HarnessProcessManager.",
+                },
+            )
+
+        sub_agent_name = body.sub_agent_name or await _recover_sub_agent_name(conversation_id)
+        resolver_agent_id = body.agent_id or _session_agent_ids.get(conversation_id)
+        resolver_cwd = await _session_runtime_cwd(conversation_id)
+        try:
+            effective_harness, spawn_env = await _resolve_harness_config(
+                agent_id=resolver_agent_id,
+                spec_resolver=spec_resolver,
+                session_id=conversation_id,
+                model_override=body.model_override,
+                harness_override=body.harness_override,
+                sub_agent_name=sub_agent_name,
+                cwd=resolver_cwd,
+            )
+            generator_spec = generator_spec_for_harness(effective_harness)
+            if generator_spec is None:
+                return BackgroundSessionTitleResponse(status="unsupported")
+            resolver_harness = generator_spec.resolver_harness or effective_harness
+            if resolver_harness != effective_harness:
+                resolved_harness, spawn_env = await _resolve_harness_config(
+                    agent_id=resolver_agent_id,
+                    spec_resolver=spec_resolver,
+                    session_id=conversation_id,
+                    model_override=body.model_override,
+                    harness_override=resolver_harness,
+                    sub_agent_name=sub_agent_name,
+                    cwd=resolver_cwd,
+                )
+                if resolved_harness != resolver_harness:
+                    return BackgroundSessionTitleResponse(status="unsupported")
+        except (httpx.HTTPError, RuntimeError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "spec_resolver_failed",
+                    "detail": _client_safe_error_detail(exc, context="spec resolve"),
+                },
+            )
+
+        context = BackgroundTitleContext(
+            prompt=body.prompt[:BACKGROUND_TITLE_MAX_PROMPT_CHARS],
+            harness=effective_harness,
+            spawn_env=dict(spawn_env or {}),
+            process_manager=process_manager,
+            cwd=resolver_cwd,
+            model_override=body.model_override,
+            session_spec=_unwrap_spec_entry(_session_spec_cache.get(conversation_id)),
+            additional_instructions=body.additional_instructions,
+        )
+        try:
+            title = await run_background_title(context)
+        except TimeoutError:
+            return JSONResponse(
+                status_code=504,
+                content={
+                    "error": "title_harness_timeout",
+                    "detail": "Harness title generation timed out.",
+                },
+            )
+        except BackgroundTitleHarnessError as exc:
+            return JSONResponse(
+                status_code=502,
+                content={"error": "title_harness_failed", "detail": str(exc)},
+            )
+        except (ImportError, OSError, RuntimeError) as exc:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": "title_harness_failed",
+                    "detail": _client_safe_error_detail(exc, context="title harness"),
+                },
+            )
+
+        if title is None:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": "title_harness_failed",
+                    "detail": "Harness title generation returned no text.",
+                },
+            )
+        return BackgroundSessionTitleResponse(
+            status="generated",
+            title=" ".join(title.split()),
+        )
+
+    async def _initialize_session(body: _JsonObject) -> JSONResponse:
+        if process_manager is None:
+            return JSONResponse(
+                status_code=501,
+                content={
+                    "error": "not_implemented",
+                    "detail": ("Runner POST /v1/sessions needs a HarnessProcessManager."),
+                },
+            )
+        session_id = body.get("session_id")
+        agent_id = body.get("agent_id")
+        if not session_id or not agent_id:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_request",
+                    "detail": ("'session_id' and 'agent_id' required."),
+                },
+            )
+        session_id = cast(str, session_id)
+        agent_id = cast(str, agent_id)
+
+        try:
+            init_context = await _load_session_init_context(
+                body,
+                session_id=session_id,
+                agent_id=agent_id,
+            )
+        except ValueError:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_request",
+                    "detail": "Invalid session initialization envelope.",
+                },
+            )
+
+        # Stamp the session's Smart Routing class before anything reads it: the
+        # spawn env is rebuilt on every harness respawn, long after this
+        # envelope is gone, and on the codex family the class decides whether
+        # the session gets the extended model catalog and the spawn-routing
+        # endpoint at all.
+        _routing_class = init_context.routing_class
+        remember_session_routing_class(session_id, _routing_class)
+        if init_context.envelope is not None:
+            _note_session_harness_override(
+                session_id, init_context.envelope.snapshot.harness_override
+            )
+
+        spec: AgentSpec | None = None
+        spec_entry: _SpecEntry | None = None
+        if spec_resolver is not None:
+            try:
+                spec_entry = await spec_resolver(agent_id, session_id)
+            except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "spec_resolver_failed",
+                        "detail": _client_safe_error_detail(exc, context="spec resolve"),
+                    },
+                )
+        if spec_entry is not None:
+            spec = _unwrap_spec_entry(spec_entry)
+            raw_sub_agent_name = body.get("sub_agent_name")
+            _sa_name_assign = cast(str | None, raw_sub_agent_name)
+            # A sub-agent's bundle assets live under its own directory; keeping
+            # the parent's workdir would load the parent's skills and local
+            # tools into the child.
+            if _sa_name_assign:
+                _sub_entry = _native_runtime._resolve_sub_agent_spec_entry(
+                    spec_entry, _sa_name_assign
+                )
+                if _sub_entry is None:
+                    _warn_unresolved_sub_agent(session_id, _sa_name_assign)
+                    _session_sub_agent_resolved[session_id] = False
+                else:
+                    spec_entry = _sub_entry
+                    spec = _unwrap_resolved_spec(_sub_entry)
+                    _session_sub_agent_resolved[session_id] = True
+            harness_name = spec.executor.config.get("harness") or spec.executor.type
+            harness_name = canonicalize_harness(harness_name) or harness_name
+
+            _start_verdict = await _evaluate_agent_start_gate(spec, harness_name)
+            if _start_verdict is not None:
+                if _start_verdict.action in ("deny", "ask"):
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": "agent_start_denied",
+                            "detail": _start_verdict.deny_text or "Agent start denied by policy",
+                        },
+                    )
+                if _start_verdict.data is not None:
+                    _apply_sandbox_override_from_verdict(spec, _start_verdict.data)
+
+            await _ensure_session_subagent_router(
+                session_id,
+                harness_name,
+                server_client=server_client,
+                routing_class=_routing_class,
+            )
+            spawn_env = _build_spawn_env_from_spec(
+                spec,
+                harness_name,
+                workdir=_resolved_spec_workdir(spec_entry),
+                cwd=await _session_runtime_cwd(session_id),
+                session_id=session_id,
+            )
+            if spawn_env is None:
+                spawn_env = await _resolve_native_spawn_env(
+                    harness_name,
+                    session_id,
+                    server_client=server_client,
+                    optional_labels=init_context.labels,
+                )
+            _session_spec_cache[session_id] = spec_entry
+        else:
+            if spec_resolver is not None:
+                # spec_resolver was configured but returned no spec for this
+                # agent_id. Return a clear 400 rather than silently proceeding
+                # with the test-only harness and leaving the session in a
+                # broken/unrunnable state.
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "no_agent_spec",
+                        "detail": (
+                            f"No agent spec found for agent_id={agent_id!r}. "
+                            "Ensure the agent is registered before creating a session."
+                        ),
+                    },
+                )
+            harness_name = "runner-test-default"
+            spawn_env = None
+
+        try:
+            await process_manager.get_client(
+                session_id,
+                harness_name,
+                env=spawn_env,
+            )
+        except RuntimeError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "harness_spawn_failed",
+                    "detail": _client_safe_error_detail(exc, context="harness spawn"),
+                },
+            )
+
+        _session_start_cache.setdefault(session_id, time.time())
+        _session_agent_ids[session_id] = agent_id
+        if session_id not in _session_event_queues:
+            _session_event_queues[session_id] = asyncio.Queue()
+        if session_id not in _session_inboxes:
+            _session_inboxes[session_id] = asyncio.Queue()
+        if session_id not in _session_async_tasks:
+            _session_async_tasks[session_id] = {}
+        raw_sub_agent_name = body.get("sub_agent_name")
+        _sa_name = cast(str | None, raw_sub_agent_name)
+        if _sa_name:
+            _session_sub_agent_names[session_id] = _sa_name
+
+        terminal_ready: bool | None = None
+
+        _native_agent = native_coding_agent_for_harness(harness_name)
+        if _native_agent is not None:
+            # Each native harness contributes only its launch parameters here;
+            # a single _launch_native_terminal call at the end runs them. The
+            # 8 uniform harnesses differ only in their lock dict and whether
+            # they pass an agent-spec resolver; the 3 special harnesses
+            # (claude/codex/antigravity) add a pre_launch check and, for
+            # claude/codex, a build_context enrichment. All wire the comment
+            # relay (pi/opencode route their policy hook through it).
+            _launch_locks = {
+                "claude": _claude_terminal_ensure_locks,
+                "codex": _codex_terminal_ensure_locks,
+                "pi": _pi_terminal_ensure_locks,
+                "cursor": _cursor_terminal_ensure_locks,
+                "kiro": _kiro_terminal_ensure_locks,
+                "antigravity": _antigravity_terminal_ensure_locks,
+                "opencode": _opencode_terminal_ensure_locks,
+                "goose": _goose_terminal_ensure_locks,
+                "hermes": _hermes_terminal_ensure_locks,
+                "qwen": _qwen_terminal_ensure_locks,
+                "kimi": _kimi_terminal_ensure_locks,
+            }[_native_agent.key]
+            _launch_ctx = NativeLaunchContext(
+                session_id=session_id,
+                resource_registry=resource_registry,
+                publish_event=_publish_event,
+                server_client=server_client,
+                ensure_comment_relay=_ensure_comment_relay_started,
+            )
+            _launch_pre: Callable[[bool], Awaitable[PreLaunchResult]] | None = None
+            _launch_build: (
+                Callable[[NativeLaunchContext], Awaitable[NativeLaunchContext]] | None
+            ) = None
+            _launch_resolve_spec: (
+                Callable[[], Awaitable[AgentSpec | ResolvedSpec | None]] | None
+            ) = None
+
+            if harness_name == "claude-native":
+
+                async def _claude_pre_launch(has_terminal: bool) -> PreLaunchResult:
+                    # Mirror the inline arm exactly: a rebuild (agent switch) tears
+                    # the stale terminal down, but the transfer-inbound check still
+                    # runs on the resulting terminal-absent state and, if a sibling
+                    # session's terminal is rotating in, wins over create. So the
+                    # combined rebuild+inbound case is teardown + wait-for-transfer,
+                    # NOT teardown + fresh create (which would race the rotation).
+                    wants_rebuild = has_terminal and await _claude_native_session_wants_rebuild(
+                        server_client, session_id, init_context.envelope
+                    )
+                    if wants_rebuild:
+                        _logger.info(
+                            "Claude terminal stale after agent switch; tearing it down to "
+                            "rebuild from current items: session=%s",
+                            session_id,
+                            extra={"session_id": session_id},
+                        )
+                    # The inline arm ran the transfer check whenever the terminal was
+                    # (or just became, via rebuild) absent. Return force_recreate and
+                    # skip together: the shell tears down first (rebuild), then honors
+                    # skip (inbound) — so rebuild+inbound is teardown + wait-for-transfer.
+                    inbound = False
+                    if not has_terminal or wants_rebuild:
+                        inbound = await _claude_native_terminal_arrives_via_transfer(
+                            server_client=server_client,
+                            session_id=session_id,
+                            resource_registry=resource_registry,
+                            session_labels=init_context.labels,
+                        )
+                        _logger.info(
+                            "Claude terminal transfer-inbound check: session=%s "
+                            "terminal_inbound=%s",
+                            session_id,
+                            inbound,
+                            extra={"session_id": session_id},
+                        )
+                    return PreLaunchResult(force_recreate=wants_rebuild, skip=inbound)
+
+                async def _claude_build_context(ctx: NativeLaunchContext) -> NativeLaunchContext:
+                    bundle_dir: Path | None = None
+                    agent_name: str | None = None
+                    skills_filter: str | list[str] = "all"
+                    try:
+                        spec = await _resolve_session_agent_spec(session_id)
+                    except OmnigentError:
+                        spec = None
+                        _logger.info(
+                            "Claude terminal spec resolution failed; continuing without "
+                            "bundle skills: session=%s",
+                            session_id,
+                            extra={"session_id": session_id},
+                        )
+                    if spec is not None:
+                        entry = _session_spec_cache.get(session_id)
+                        bundle_dir = _resolved_spec_workdir(entry) if entry is not None else None
+                        agent_name = getattr(spec, "name", None)
+                        skills_filter = getattr(spec, "skills_filter", "all")
+                    if bundle_dir is None:
+                        bundle_dir = Path(tempfile.mkdtemp(prefix="omnigent-skill-bundle-"))
+                    _logger.info(
+                        "Claude terminal auto-create inputs resolved: session=%s "
+                        "bundle_dir=%s agent_name=%s skills_filter=%s",
+                        session_id,
+                        bundle_dir,
+                        agent_name,
+                        skills_filter,
+                        extra={"session_id": session_id},
+                    )
+                    _ensure_orchestrator_skills_in_bundle(bundle_dir, spec)
+                    return dataclasses.replace(
+                        ctx,
+                        bundle_dir=bundle_dir,
+                        agent_name=agent_name,
+                        agent_spec=spec,
+                        skills_filter=skills_filter,
+                        session_init=init_context.envelope,
+                        auth_token_factory=auth_token_factory,
+                        resolve_launch_config=lambda: _resolve_session_claude_launch_config(
+                            session_id
+                        ),
+                        record_launch_config=_session_claude_launch_configs.__setitem__,
+                    )
+
+                _launch_pre = _claude_pre_launch
+                _launch_build = _claude_build_context
+
+            elif harness_name == "codex-native":
+
+                async def _codex_pre_launch(has_terminal: bool) -> PreLaunchResult:
+                    needs = await _codex_session_needs_runner_terminal(server_client, session_id)
+                    if not has_terminal:
+                        inbound = await _codex_native_terminal_arrives_via_transfer(
+                            server_client=server_client,
+                            session_id=session_id,
+                            resource_registry=resource_registry,
+                        )
+                        _logger.info(
+                            "Codex terminal transfer-inbound check: session=%s "
+                            "terminal_inbound=%s",
+                            session_id,
+                            inbound,
+                            extra={"session_id": session_id},
+                        )
+                        if inbound:
+                            return PreLaunchResult(skip=True)
+                    if not needs and not has_terminal:
+                        _logger.info(
+                            "Skipping codex terminal auto-create for %s; session "
+                            "snapshot was not available.",
+                            session_id,
+                        )
+                    return PreLaunchResult(needs_terminal=needs)
+
+                async def _codex_build_context(ctx: NativeLaunchContext) -> NativeLaunchContext:
+                    bundle_dir: Path | None = None
+                    skills_filter: str | list[str] = "all"
+                    try:
+                        spec = await _resolve_session_agent_spec(session_id)
+                    except OmnigentError:
+                        spec = None
+                    if spec is not None:
+                        entry = _session_spec_cache.get(session_id)
+                        bundle_dir = _resolved_spec_workdir(entry) if entry is not None else None
+                        skills_filter = getattr(spec, "skills_filter", "all")
+                    if bundle_dir is not None and spec is not None:
+                        _ensure_orchestrator_skills_in_bundle(bundle_dir, spec)
+                    # Preserve the inline arm's use of the outer spec_entry (not the
+                    # locally-resolved spec) as agent_spec.
+                    return dataclasses.replace(
+                        ctx,
+                        bundle_dir=bundle_dir,
+                        skills_filter=skills_filter,
+                        agent_spec=spec_entry,
+                    )
+
+                _launch_pre = _codex_pre_launch
+                _launch_build = _codex_build_context
+
+            elif harness_name == "antigravity-native":
+
+                async def _antigravity_pre_launch(has_terminal: bool) -> PreLaunchResult:
+                    needs = (
+                        await _session_payload_for_host_spawn_check(server_client, session_id)
+                    ) is not None
+                    if not has_terminal:
+                        inbound = await _antigravity_native_terminal_arrives_via_transfer(
+                            server_client=server_client,
+                            session_id=session_id,
+                            resource_registry=resource_registry,
+                        )
+                        _logger.info(
+                            "Antigravity terminal transfer-inbound check: session=%s "
+                            "terminal_inbound=%s",
+                            session_id,
+                            inbound,
+                            extra={"session_id": session_id},
+                        )
+                        if inbound:
+                            return PreLaunchResult(skip=True)
+                    if not needs:
+                        _logger.info(
+                            "Skipping antigravity terminal auto-create for %s; session "
+                            "snapshot was not available.",
+                            session_id,
+                        )
+                    return PreLaunchResult(needs_terminal=needs)
+
+                _launch_pre = _antigravity_pre_launch
+
+            elif harness_name == "pi-native":
+                # pi resolves its spec unwrapped — a resolution error surfaces as
+                # a terminal-start error (the resolver does not swallow it).
+                _launch_resolve_spec = lambda: _resolve_session_agent_spec(session_id)  # noqa: E731
+            elif harness_name in ("cursor-native", "opencode-native", "kimi-native"):
+                _launch_resolve_spec = lambda: _resolve_session_agent_spec_or_none(  # noqa: E731
+                    session_id
+                )
+
+            _launch_result = await _launch_native_terminal(
+                harness_name,
+                _launch_ctx,
+                ensure_locks=_launch_locks,
+                pre_launch=_launch_pre,
+                build_context=_launch_build,
+                resolve_agent_spec=_launch_resolve_spec,
+            )
+            # Only claude reported terminal_ready in the create-session response.
+            if harness_name == "claude-native":
+                terminal_ready = _launch_result
+
+                # Start the loopback relay now instead of at the first
+                # web-dispatched turn: a prompt typed directly in the TUI
+                # fires policy hooks immediately, and without the relay every
+                # hook falls back to a Python spawn + WAN round trip. In the
+                # background so session create doesn't wait on it — hooks
+                # that beat it use that same fallback.
+                async def _start_claude_relay_early() -> None:
+                    try:
+                        await _ensure_comment_relay_started(
+                            session_id, session_labels=init_context.labels
+                        )
+                    except Exception:
+                        _logger.exception(
+                            "Failed to pre-start comment relay for %s",
+                            session_id,
+                            extra={"session_id": session_id},
+                        )
+
+                _relay_task = asyncio.create_task(
+                    _start_claude_relay_early(),
+                    name=f"claude-comment-relay:{session_id}",
+                )
+                _relay_task.add_done_callback(_background_tasks.discard)
+                _background_tasks.add(_relay_task)
+
+        if (
+            spec is not None
+            and not is_native_harness(harness_name)
+            and not _sa_name
+            and resource_registry.terminal_registry is not None
+        ):
+            _repl_lock = _repl_terminal_ensure_locks.setdefault(session_id, asyncio.Lock())
+            async with _repl_lock:
+                _tr = resource_registry.terminal_registry
+                _has_repl_terminal = (
+                    _tr.get(session_id, _REPL_TERMINAL_NAME, _REPL_TERMINAL_SESSION_KEY)
+                    is not None
+                )
+                if not _has_repl_terminal:
+                    _publish_terminal_pending(_publish_event, session_id, True)
+                    try:
+                        repl_agent_spec = await _resolve_session_agent_spec(session_id)
+                    except OmnigentError:
+                        repl_agent_spec = None
+                    try:
+                        await _auto_create_repl_terminal(
+                            session_id,
+                            resource_registry,
+                            _publish_event,
+                            server_client=server_client,
+                            agent_spec=repl_agent_spec,
+                        )
+                    except Exception:
+                        _logger.exception(
+                            "Failed to auto-create omnigent REPL terminal for %s",
+                            session_id,
+                        )
+                    finally:
+                        _publish_terminal_pending(_publish_event, session_id, False)
+
+        # Resume only an undelivered user message. A trailing tool call/result
+        # may represent a persisted mutation: reconnect must leave it for
+        # explicit artifact recovery, not re-drive the original model turn.
+        # Native terminal transcripts are mirrored from the underlying
+        # runtime — a trailing user item can be a real failed native turn —
+        # so skip the history load (and its attachment downloads) entirely.
+        #
+        # Skip the recovery-turn check when the server set
+        # suppress_recovery_turn=True in the init envelope.  That flag means
+        # the server is about to forward the triggering message immediately
+        # after this handshake completes.  If the message was already
+        # persisted to DB before the init call (invariant I1), the history
+        # load would see it and start a redundant recovery turn; the
+        # subsequent forward would then find _active_turns occupied, buffer
+        # the message, and re-process it once the recovery turn finishes —
+        # causing the first message to be silently ignored (sandbox/lakebox
+        # wake) or processed twice (managed relaunch).
+        _suppress_recovery = (
+            init_context.envelope is not None and init_context.envelope.suppress_recovery_turn
+        )
+        # A provider-limit wait outlives the process that scheduled it: hold the
+        # session until its reset instead of re-driving the turn right now.
+        _held_by_limit_wait = _restore_limit_wait_on_init(session_id, agent_id, body)
+        if _held_by_limit_wait is not None:
+            _suppress_recovery = True
+        history: list[_JsonObject]
+        if is_native_harness(harness_name):
+            await _seed_last_server_item_id(session_id)
+            history = []
+        else:
+            history = await _load_history_as_input(session_id)
+        if history:
+            _session_histories[session_id] = history
+            last = history[-1]
+            last_type = last.get("type")
+            last_role = last.get("role")
+            needs_turn = last_type == "message" and last_role == "user"
+            if needs_turn and not _suppress_recovery and session_id not in _active_turns:
+                _begin_turn_slot(session_id)
+                _publish_turn_status(session_id, "running")
+                msg_body = {
+                    "agent_id": agent_id,
+                    "model": body.get("model", agent_id),
+                }
+                _turn_task = asyncio.create_task(
+                    _run_turn_bg(msg_body, session_id),
+                    name=f"turn-recover-{session_id}",
+                )
+                _active_turns[session_id] = _turn_task
+                _turn_task.add_done_callback(
+                    _background_tasks.discard,
+                )
+                _background_tasks.add(_turn_task)
+
+        if session_id in _active_turns:
+            status = "running"
+        elif _held_by_limit_wait is not None:
+            status = _held_by_limit_wait
+        else:
+            status = "idle"
+        return JSONResponse(
+            status_code=201,
+            content={
+                "id": session_id,
+                "agent_id": agent_id,
+                "status": status,
+                "created_at": int(_session_start_cache[session_id]),
+                "title": None,
+                "labels": {},
+                "runner_id": None,
+                "reasoning_effort": None,
+                "items": [],
+                "permission_level": None,
+                "session_init_protocol_version": (
+                    init_context.envelope.protocol_version
+                    if init_context.envelope is not None
+                    else None
+                ),
+                "terminal_ready": terminal_ready,
+            },
+        )
+
+    @app.post("/v1/sessions")
+    async def create_session(request: Request) -> JSONResponse:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_request",
+                    "detail": "Session initialization body must be a JSON object.",
+                },
+            )
+        session_id = body.get("session_id")
+        agent_id = body.get("agent_id")
+        if not isinstance(session_id, str) or not isinstance(agent_id, str):
+            return await _initialize_session(body)
+        sub_agent_name = body.get("sub_agent_name")
+        key = (
+            session_id,
+            agent_id,
+            sub_agent_name if isinstance(sub_agent_name, str) else None,
+        )
+        task = _session_init_tasks.get(key)
+        if task is None:
+            task = asyncio.create_task(
+                _initialize_session(body),
+                name=f"session-init-{session_id}",
+            )
+            _session_init_tasks[key] = task
+
+            def _drop_completed_init(done: asyncio.Task[JSONResponse]) -> None:
+                if _session_init_tasks.get(key) is done:
+                    _session_init_tasks.pop(key, None)
+
+            task.add_done_callback(_drop_completed_init)
+        response = await asyncio.shield(task)
+        return JSONResponse(
+            status_code=response.status_code,
+            content=json.loads(bytes(response.body)),
+        )
+
+    @app.get("/v1/sessions/{session_id}/stream")
+    async def stream_session(session_id: str) -> StreamingResponse:
+
+        async def _event_generator() -> AsyncIterator[bytes]:
+            queue = _session_event_queues.get(session_id)
+            if queue is None:
+                queue = asyncio.Queue()
+                _session_event_queues[session_id] = queue
+            heartbeat_frame = b'data: {"type": "session.heartbeat"}\n\n'
+            yield heartbeat_frame
+            while True:
+                try:
+                    event = await asyncio.wait_for(
+                        queue.get(), timeout=_SESSION_STREAM_HEARTBEAT_S
+                    )
+                except asyncio.TimeoutError:
+                    yield heartbeat_frame
+                    continue
+                if event is None:
+                    break
+                frame = "data: " + json.dumps(event) + "\n\n"
+                try:
+                    yield frame.encode("utf-8")
+                except (GeneratorExit, asyncio.CancelledError):
+                    queue.put_nowait(event)
+                    return
+            yield b"data: [DONE]\n\n"
+
+        return StreamingResponse(
+            _event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/v1/sessions/{session_id}")
+    async def get_session(session_id: str) -> JSONResponse:
+        if process_manager is None:
+            return JSONResponse(
+                status_code=501,
+                content={
+                    "error": "not_implemented",
+                    "detail": ("Runner GET /v1/sessions/{id} needs a HarnessProcessManager."),
+                },
+            )
+        if not process_manager.has_session(session_id):
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "not_found",
+                    "detail": (f"No session '{session_id}' on this runner."),
+                },
+            )
+        has_turn = session_id in _active_turns or process_manager.has_active_turn(session_id)
+        status = "running" if has_turn else "idle"
+        agent_id = _session_agent_ids.get(session_id)
+        if agent_id is None:
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "error": "internal_error",
+                    "detail": (
+                        f"Session '{session_id}' registered but agent_id missing from cache."
+                    ),
+                },
+            )
+        created_at = _session_start_cache.get(session_id)
+        if created_at is None:
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "error": "internal_error",
+                    "detail": (
+                        f"Session '{session_id}' registered but start_time missing from cache."
+                    ),
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "id": session_id,
+                "agent_id": agent_id,
+                "status": status,
+                "created_at": int(created_at),
+                "title": None,
+                "labels": {},
+                "runner_id": None,
+                "reasoning_effort": None,
+                "items": [],
+                "permission_level": None,
+            },
+        )
+
+    @app.delete("/v1/sessions/{session_id}")
+    async def delete_session(session_id: str) -> JSONResponse:
+        turn_task = _active_turns.pop(session_id, None)
+        if turn_task is not None and isinstance(turn_task, asyncio.Task):
+            turn_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await turn_task
+        _session_message_buffers.pop(session_id, None)
+        _live_response_id.pop(session_id, None)
+        # Clear all desync/turn state so a recreated same-id session starts clean.
+        _turn_bind_epoch.pop(session_id, None)
+        _desync_terminalized.pop(session_id, None)
+        _desynced_sessions.discard(session_id)
+        _native_pane_status.pop(session_id, None)
+        _ingest_next_seq.pop(session_id, None)
+        _ingest_now_serving.pop(session_id, None)
+        _ingest_cond.pop(session_id, None)
+        _codex_terminal_ensure_locks.pop(session_id, None)
+        _claude_terminal_ensure_locks.pop(session_id, None)
+        _pi_terminal_ensure_locks.pop(session_id, None)
+        _cursor_terminal_ensure_locks.pop(session_id, None)
+        _kiro_terminal_ensure_locks.pop(session_id, None)
+        _antigravity_terminal_ensure_locks.pop(session_id, None)
+        _goose_terminal_ensure_locks.pop(session_id, None)
+        _qwen_terminal_ensure_locks.pop(session_id, None)
+        _kimi_terminal_ensure_locks.pop(session_id, None)
+        _hermes_terminal_ensure_locks.pop(session_id, None)
+        _repl_terminal_ensure_locks.pop(session_id, None)
+        _interrupted_sessions.discard(session_id)
+        await _cancel_auto_forwarder_task(session_id)
+
+        if process_manager is not None:
+            await process_manager.forward_cancel(session_id)
+
+        queue = _session_event_queues.get(session_id)
+        if queue is not None:
+            queue.put_nowait(None)
+
+        await resource_registry.cleanup_session(session_id)
+
+        if process_manager is not None:
+            await process_manager.release(session_id)
+
+        await _delete_native_bridge_dirs(
+            server_client=server_client,
+            session_id=session_id,
+        )
+
+        # The SDK harnesses' router is started here (not by a terminal launch
+        # path), so this is its only teardown: without it the session leaks an
+        # HTTP server, its thread, and a live bearer token on disk.
+        from omnigent.runner.subagent_routing import shutdown_session_router
+
+        await asyncio.to_thread(shutdown_session_router, session_id)
+        forget_session_routing_class(session_id)
+
+        from omnigent.runner.tool_dispatch import forget_spawn_family
+
+        forget_spawn_family(session_id)
+
+        # Increment before clearing caches so in-flight fills see a changed
+        # generation and discard rather than repopulating entries for a dead
+        # (or reborn) session.
+        _session_cache_generations[session_id] = _session_cache_generations.get(session_id, 0) + 1
+
+        _session_spec_cache.pop(session_id, None)
+        _session_harness_overrides.pop(session_id, None)
+        _session_skills_cache.pop(session_id, None)
+        _session_cursor_model_names.pop(session_id, None)
+        _drop_session_claude_launch_config(session_id)
+        _session_start_cache.pop(session_id, None)
+        _session_workspace_cache.pop(session_id, None)
+        _session_snapshot_cache.pop(session_id, None)
+        _session_snapshot_locks.pop(session_id, None)
+        _session_init_envelopes.pop(session_id, None)
+        _session_reasoning_effort.pop(session_id, None)
+        _session_spec_locks.pop(session_id, None)
+        _session_fs_registries.pop(session_id, None)
+        _session_agent_ids.pop(session_id, None)
+        _session_tool_schemas.pop(session_id, None)
+        _session_tool_spec_entries.pop(session_id, None)
+        _session_mcp_spec_hash.pop(session_id, None)
+        _session_mcp_tool_names.pop(session_id, None)
+        _session_autonomous_lifecycles.pop(session_id, None)
+        _session_native_verification.pop(session_id, None)
+        _session_pending_client_mutations.pop(session_id, None)
+        _session_lifecycle_echo_suppressions.pop(session_id, None)
+        _instruction_delivery_warned.pop(session_id, None)
+        _session_sub_agent_resolved.pop(session_id, None)
+        if _binding := _session_comment_relays.pop(session_id, None):
+            _binding.relay.close()
+        _session_histories.pop(session_id, None)
+        _last_server_item_id.pop(session_id, None)
+        _session_event_queues.pop(session_id, None)
+        _session_inboxes.pop(session_id, None)
+        _subagent_wake_pending.discard(session_id)
+        _stranded_wake_parents.discard(session_id)
+        _last_rewake_notice.pop(session_id, None)
+        _session_sub_agent_names.pop(session_id, None)
+        unregister_child_session(session_id)
+        unregister_subagent_work_for_session(session_id)
+        if filesystem_registry is not None:
+            filesystem_registry.unregister_conversation(session_id)
+        for _task, evt in _session_async_tasks.pop(session_id, {}).values():
+            evt.set()
+        for _tmr in _session_timers.pop(session_id, {}).values():
+            _tmr.cancel()
+        _pending_turn_bodies.pop(session_id, None)
+        _provider_limit_attempts.pop(session_id, None)
+        _forget_limit_wait(session_id)
+        _version_cache.pop(session_id, None)
+        stale_resp_ids = [rid for rid, cid in _resp_to_conv.items() if cid == session_id]
+        for rid in stale_resp_ids:
+            _resp_to_conv.pop(rid, None)
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "session_id": session_id,
+                "object": "session.deleted",
+                "deleted": True,
+            },
+        )
+
+    async def _seed_last_server_item_id(session_id: str) -> None:
+        """
+        Record the newest server item ID without loading history.
+
+        Native-harness sessions never call ``_load_history_as_input``
+        (their transcripts are mirrored from the underlying runtime), but
+        harness compaction persistence still needs the latest server item
+        ID as its anchor — fetch just that ID.
+
+        :param session_id: Session/conversation identifier,
+            e.g. ``"conv_abc123"``.
+        """
+        try:
+            resp = await server_client.get(
+                f"/v1/sessions/{session_id}/items",
+                params={"limit": "1", "order": "desc"},
+                timeout=10.0,
+            )
+            if resp.status_code != 200:
+                _logger.warning(
+                    "Last-item seed returned %d for session=%s",
+                    resp.status_code,
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+                return
+            page_items = resp.json().get("data", [])
+        except (httpx.HTTPError, ValueError):
+            _logger.warning(
+                "Last-item seed failed for session=%s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return
+        last_id = page_items[0].get("id") if page_items else None
+        if last_id:
+            _last_server_item_id[session_id] = last_id
+
+    async def _load_history_as_input(
+        session_id: str,
+        drop_item_id: str | None = None,
+    ) -> list[_JsonObject]:
+        all_items: list[_JsonObject] = []
+        after_cursor: str | None = None
+        while True:
+            params: dict[str, str] = {
+                "limit": "100",
+                "order": "asc",
+            }
+            if after_cursor is not None:
+                params["after"] = after_cursor
+            try:
+                resp = await server_client.get(
+                    f"/v1/sessions/{session_id}/items",
+                    params=params,
+                    timeout=10.0,
+                )
+                if resp.status_code != 200:
+                    _logger.warning(
+                        "History load returned %d for session=%s",
+                        resp.status_code,
+                        session_id,
+                        extra={"session_id": session_id},
+                    )
+                    break
+            except httpx.HTTPError:
+                _logger.warning(
+                    "History load failed for session=%s",
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+                break
+            page = resp.json()
+            page_items = page.get("data", [])
+            if not page_items:
+                break
+            all_items.extend(page_items)
+            last_id = page_items[-1].get("id")
+            if last_id:
+                _last_server_item_id[session_id] = last_id
+            if not page.get("has_more", False):
+                break
+            after_cursor = last_id
+
+        if drop_item_id is not None:
+            all_items = [it for it in all_items if it.get("id") != drop_item_id]
+
+        converted = _convert_raw_items_to_input(all_items)
+        # Items are persisted pre-resolution, so reloaded history can still
+        # carry raw file_id blocks (the runner has no file/artifact stores).
+        # Resolve them the same way current-turn intake does.
+        for item in converted:
+            content = item.get("content")
+            if item.get("type") == "message" and isinstance(content, list):
+                item["content"] = await _resolve_forwarded_message_content(
+                    content,
+                    session_id=session_id,
+                    server_client=server_client,
+                )
+        return converted
+
+    def _convert_raw_items_to_input(
+        items: list[_JsonObject],
+    ) -> list[_JsonObject]:
+        compaction_idx: int | None = None
+        for i, item in enumerate(items):
+            if item.get("type") == "compaction":
+                compaction_idx = i
+
+        result: list[_JsonObject] = []
+        if compaction_idx is not None:
+            c = items[compaction_idx]
+            _compacted = cast(list[_JsonObject] | None, c.get("compacted_messages"))
+            if _compacted:
+                result.extend(_compacted)
+            else:
+                result.append(
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": (
+                                    "[Automatically generated summary of prior "
+                                    "conversation context.]\n\n"
+                                    "Please provide a summary of our conversation so far."
+                                ),
+                            }
+                        ],
+                    }
+                )
+                result.append(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": c.get("summary", ""),
+                            }
+                        ],
+                    }
+                )
+            remaining = items[compaction_idx + 1 :]
+        else:
+            remaining = items
+
+        _skipped_types: list[str] = []
+        for item in remaining:
+            item_type = item.get("type")
+            if item_type not in (
+                "message",
+                "function_call",
+                "function_call_output",
+                "error",
+            ):
+                _skipped_types.append(str(item_type))
+            if item_type == "message":
+                result.append(
+                    {
+                        "type": "message",
+                        "role": item.get("role", "user"),
+                        "content": item.get("content", []),
+                    }
+                )
+            elif item_type == "function_call":
+                result.append(
+                    {
+                        "type": "function_call",
+                        "call_id": item.get("call_id"),
+                        "name": item.get("name"),
+                        "arguments": item.get("arguments"),
+                    }
+                )
+            elif item_type == "function_call_output":
+                result.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": item.get("call_id"),
+                        "output": item.get("output"),
+                    }
+                )
+            elif item_type == "error":
+                error_message = item.get("message")
+                code = item.get("code")
+                source = item.get("source")
+                result.append(
+                    {
+                        "type": "error",
+                        "source": source if isinstance(source, str) and source else "execution",
+                        "code": code if isinstance(code, str) and code else "error",
+                        "message": (
+                            error_message
+                            if isinstance(error_message, str) and error_message
+                            else "unknown error"
+                        ),
+                    }
+                )
+        if _skipped_types:
+            _logger.warning(
+                "_convert_raw_items_to_input: skipped %d items with types: %s",
+                len(_skipped_types),
+                _skipped_types,
+                extra={"session_id": runner_primary_session_id()},
+            )
+        _logger.info(
+            "_convert_raw_items_to_input: %d raw items → %d converted (compaction_idx=%s)",
+            len(items),
+            len(result),
+            compaction_idx,
+            extra={"session_id": runner_primary_session_id()},
+        )
+        return result
+
+    def _extract_last_assistant_text(session_id: str) -> str:
+        history = _session_histories.get(session_id, [])
+        for item in reversed(history):
+            if item.get("role") == "assistant":
+                content = item.get("content")
+                if isinstance(content, str):
+                    return content
+                if isinstance(content, list):
+                    parts = []
+                    for block in content:
+                        if isinstance(block, dict):
+                            text = block.get("text") or block.get("input_text")
+                            if text:
+                                parts.append(str(text))
+                        elif isinstance(block, str):
+                            parts.append(block)
+                    return "\n".join(parts) if parts else ""
+        return ""
+
+    async def _handle_harness_compaction(
+        conv: str,
+        event: _JsonObject,
+    ) -> None:
+        summary = cast(str, event.get("summary", ""))
+        token_count = cast(int, event.get("total_tokens") or 0)
+        model = cast(str | None, event.get("summary_model"))
+        last_item_id = _last_server_item_id.get(conv)
+
+        if not last_item_id:
+            _logger.warning(
+                "Skipping harness compaction persist for %s: no "
+                "server-side last_item_id available",
+                conv,
+                extra={"session_id": conv},
+            )
+            return
+
+        compacted_messages = cast(list[_JsonObject] | None, event.get("compacted_messages"))
+        compaction_event: _JsonObject = {
+            "type": "compaction",
+            "summary": summary,
+            "last_item_id": last_item_id,
+            "model": model,
+            "token_count": token_count,
+        }
+        if compacted_messages:
+            compaction_event["compacted_messages"] = compacted_messages
+        try:
+            await server_client.post(
+                f"/v1/sessions/{conv}/events",
+                json={
+                    "type": "compaction",
+                    "data": compaction_event,
+                },
+                timeout=10.0,
+            )
+        except (httpx.HTTPError, RuntimeError):
+            _logger.warning(
+                "Failed to persist harness compaction item for %s",
+                conv,
+                exc_info=True,
+                extra={"session_id": conv},
+            )
+
+        if compacted_messages:
+            _session_histories[conv] = compacted_messages
+        else:
+            _session_histories[conv] = [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": (
+                                "[Automatically generated summary of prior "
+                                "conversation context.]\n\n"
+                                "Please provide a summary of our conversation so far."
+                            ),
+                        }
+                    ],
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": summary,
+                        }
+                    ],
+                },
+            ]
+
+    _CANCELLATION_TOOL_OUTPUT = "[Cancelled — tool execution was interrupted.]"
+    _CANCELLATION_MARKER_TEXT = (
+        "[System: interrupted]\n"
+        "The user interrupted and abandoned their previous request (the user "
+        "message immediately before this one). Do not resume or act on that "
+        "interrupted request unless the user asks for it again; treat the next "
+        "user message as the current instruction. The preceding assistant "
+        "message may be incomplete."
+    )
+
+    def _append_cancellation_items(conv_id: str) -> None:
+        history = _session_histories.get(conv_id, [])
+
+        call_ids_with_output: set[str] = set()
+        dangling_calls: list[_JsonObject] = []
+        for item in history:
+            itype = item.get("type")
+            if itype == "function_call":
+                cid = item.get("call_id")
+                if cid:
+                    dangling_calls.append(item)
+            elif itype == "function_call_output":
+                cid = item.get("call_id")
+                if cid:
+                    call_ids_with_output.add(cast(str, cid))
+
+        items_to_persist: list[_JsonObject] = []
+        synthetic_items: list[_JsonObject] = []
+        cached_spec_entry = _session_spec_cache.get(conv_id)
+        cached_spec = _unwrap_resolved_spec(cached_spec_entry)
+        agent_name = cached_spec.name if cached_spec else "unknown"
+        for fc in dangling_calls:
+            call_id = fc["call_id"]
+            if call_id not in call_ids_with_output:
+                fc_for_db = dict(fc)
+                fc_for_db.setdefault("agent", agent_name)
+                items_to_persist.append(fc_for_db)
+                synthetic_output: _JsonObject = {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": _CANCELLATION_TOOL_OUTPUT,
+                }
+                synthetic_items.append(synthetic_output)
+                items_to_persist.append(synthetic_output)
+
+        marker: _JsonObject = {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": _CANCELLATION_MARKER_TEXT,
+                }
+            ],
+        }
+        synthetic_items.append(marker)
+        items_to_persist.append(marker)
+
+        _session_histories.setdefault(conv_id, []).extend(synthetic_items)
+
+        loop = asyncio.get_running_loop()
+        _task = loop.create_task(
+            _persist_cancellation_items(conv_id, items_to_persist),
+            name=f"persist-cancel-{conv_id}",
+        )
+        _task.add_done_callback(_background_tasks.discard)
+        _background_tasks.add(_task)
+
+    async def _persist_cancellation_items(
+        conv_id: str,
+        items: list[_JsonObject],
+    ) -> None:
+        import uuid as _uuid
+
+        response_id = f"cancel_{_uuid.uuid4().hex}"
+        for item in items:
+            item_type = item.get("type", "message")
+            item_data = {k: v for k, v in item.items() if k != "type"}
+            try:
+                await server_client.post(
+                    f"/v1/sessions/{conv_id}/events",
+                    json={
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": item_type,
+                            "item_data": item_data,
+                            "response_id": response_id,
+                        },
+                    },
+                    timeout=10.0,
+                )
+            except (httpx.HTTPError, RuntimeError):
+                _logger.warning(
+                    "Failed to persist cancellation item for %s: %s",
+                    conv_id,
+                    item_type,
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+
+    async def _recover_sub_agent_name(conv_id: str) -> str | None:
+        cached = _session_sub_agent_names.get(conv_id)
+        if cached:
+            return cached
+        try:
+            snapshot = await _session_snapshot(conv_id)
+        except Exception:  # noqa: BLE001 — best-effort recovery
+            return None
+        name = snapshot.sub_agent_name if snapshot is not None else None
+        if name:
+            _session_sub_agent_names[conv_id] = name
+        return name
+
+    async def _ensure_subagent_work_entry(conv_id: str) -> _SubagentWorkEntry | None:
+        existing = get_subagent_work(conv_id)
+        if existing is not None:
+            return existing
+        if conv_id in _drained_delivered_subagent_children:
+            return None
+        try:
+            snapshot = await _session_snapshot(conv_id)
+        except Exception:  # noqa: BLE001 — best-effort recovery
+            return None
+        parent_id = snapshot.parent_session_id
+        if not parent_id or parent_id == conv_id:
+            return None
+        agent = snapshot.sub_agent_name or snapshot.agent_name or "sub-agent"
+        return register_subagent_work(
+            parent_session_id=parent_id,
+            child_session_id=conv_id,
+            agent=agent,
+            title=snapshot.sub_agent_name or "",
+        )
+
+    def _note_session_harness_override(conv_id: str, harness_override: str | None) -> None:
+        """Record the harness a session was forwarded, so reads match the run.
+
+        A routed child arrives with ``harness_override`` naming a harness its
+        (sub-)agent spec never declared — Smart Routing picks it on the first
+        message. The ``"auto"`` sentinel is not a harness, so it is ignored.
+
+        :param conv_id: Session/conversation id, e.g. ``"conv_child456"``.
+        :param harness_override: The forwarded override, e.g. ``"codex"``.
+        :returns: None.
+        """
+        if not harness_override or harness_override == "auto":
+            return
+        _session_harness_overrides[conv_id] = (
+            canonicalize_harness(harness_override) or harness_override
+        )
+
+    def _session_harness_name(conv_id: str) -> str | None:
+        # The override wins: a routed session runs the harness the server
+        # pinned, not the one its spec declares. Reading the spec here left a
+        # sub-agent whose spec says ``claude-native`` looking native while it
+        # actually ran ``claude-sdk``, so its completion was never pushed to
+        # the parent inbox (the native path that owes it never ran).
+        override = _session_harness_overrides.get(conv_id)
+        if override is not None:
+            return override
+        spec = _session_spec_cache.get(conv_id)
+        if spec is None:
+            return None
+        h = spec.executor.config.get("harness") or spec.executor.type
+        return canonicalize_harness(h) or h
+
+    def _publish_turn_status(
+        conv_id: str,
+        status: str,
+        error: Mapping[str, object] | None = None,
+    ) -> None:
+        if status == "waiting" and not (
+            _server_version is not None and _version_supports_waiting_status(_server_version)
+        ):
+            status = "running"
+        harness = _session_harness_name(conv_id)
+        if status != "failed" and harness in {
+            "claude-native",
+            "pi-native",
+            "cursor-native",
+            "kiro-native",
+            "goose-native",
+            "qwen-native",
+            "kimi-native",
+            "hermes-native",
+        }:
+            return
+        if status == "idle" and harness in {"codex-native", "antigravity-native"}:
+            return
+        event: _JsonObject = {"type": "session.status", "status": status}
+        if error is not None:
+            event["error"] = error
+        if status == "failed":
+            # Canonical broken-turn signal: every failed turn shown in the UI
+            # funnels through here, so log once at ERROR for the dashboard.
+            _logger.error(
+                "turn surfaced to UI as failed for %s (harness=%s): %s",
+                conv_id,
+                harness,
+                error,
+                extra={"session_id": conv_id},
+            )
+        _publish_event(conv_id, event)
+
+    def _is_native_harness(conv_id: str) -> bool:
+        return is_native_harness(_session_harness_name(conv_id))
+
+    async def _codex_native_bridge_state_for_session(
+        conv_id: str,
+        *,
+        action: str,
+        missing_state_log_level: int = logging.WARNING,
+    ) -> CodexNativeBridgeState | None:
+        from omnigent.codex_native_bridge import (
+            CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+            bridge_dir_for_bridge_id,
+            read_bridge_state,
+        )
+
+        labels = await _session_labels_for_runner_spawn(
+            server_client=server_client,
+            session_id=conv_id,
+        )
+        bridge_id = labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
+        state = read_bridge_state(bridge_dir_for_bridge_id(bridge_id))
+        if state is None:
+            _logger.log(
+                missing_state_log_level,
+                "Codex-native %s skipped for %s: no bridge state.",
+                action,
+                conv_id,
+            )
+            return None
+        if state.session_id != conv_id:
+            _logger.warning(
+                "Codex-native %s skipped for %s: bridge belongs to %s.",
+                action,
+                conv_id,
+                state.session_id,
+            )
+            return None
+        return state
+
+    codex_goal_runner = CodexGoalRunner(
+        bridge_state_for_session=_codex_native_bridge_state_for_session,
+        client_safe_error_detail=_client_safe_error_detail,
+        logger=_logger,
+    )
+
+    async def _handle_codex_native_settings_update(
+        conv_id: str,
+        settings: _JsonObject,
+    ) -> Response:
+        from omnigent.codex_native_app_server import client_for_transport
+
+        if not settings:
+            return Response(status_code=204)
+        state = await _codex_native_bridge_state_for_session(conv_id, action="settings update")
+        if state is None:
+            # No loaded Codex bridge means nothing applied the settings; a
+            # silent 204 here would let the caller claim a switch the
+            # app-server never saw.
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "codex_native_settings_update_failed",
+                    "detail": "Codex-native settings update requires a loaded Codex bridge.",
+                },
+            )
+
+        codex_client = client_for_transport(
+            state.socket_path,
+            client_name="omnigent-codex-native-runner",
+        )
+        try:
+            await codex_client.connect()
+            await codex_client.request(
+                "thread/settings/update",
+                {
+                    "threadId": state.thread_id,
+                    **settings,
+                },
+            )
+        except Exception as exc:
+            _logger.warning(
+                "Codex-native thread/settings/update failed for session=%s thread=%s settings=%s",
+                conv_id,
+                state.thread_id,
+                sorted(settings),
+                exc_info=True,
+                extra={"session_id": conv_id},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "codex_native_settings_update_failed",
+                    "detail": _client_safe_error_detail(
+                        exc, context="codex-native settings update"
+                    ),
+                },
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                await codex_client.close()
+        return Response(status_code=204)
+
+    async def _codex_native_model_and_effort_for_settings_update(
+        conv_id: str,
+    ) -> tuple[str | None, str | None]:
+        model: str | None = None
+        effort: str | None = None
+        if server_client is not None:
+            try:
+                resp = await server_client.get(
+                    f"/v1/sessions/{urllib.parse.quote(conv_id, safe='')}",
+                    timeout=10.0,
+                )
+                if resp.status_code == 200:
+                    snapshot = resp.json()
+                    if isinstance(snapshot, dict):
+                        # ``llm_model`` is the harness's own report — the model
+                        # the pane is actually on. ``model_override`` is only a
+                        # request and may predate a relaunch or an unconfirmed
+                        # switch, so it is the fallback, not the lead: a
+                        # plan-mode toggle must re-assert the pane's real
+                        # model, never resurrect a stale ask.
+                        raw_model = snapshot.get("llm_model") or snapshot.get("model_override")
+                        if isinstance(raw_model, str) and raw_model.strip():
+                            model = raw_model.strip()
+                        raw_effort = snapshot.get("reasoning_effort")
+                        if isinstance(raw_effort, str) and raw_effort.strip():
+                            effort = raw_effort.strip()
+            except (httpx.HTTPError, RuntimeError, ValueError):
+                _logger.warning(
+                    "Codex-native plan-mode update could not fetch session snapshot for %s",
+                    conv_id,
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+
+        if model is None:
+            model = _codex_native_model_from_spec(_session_spec_cache.get(conv_id))
+        return model, effort
+
+    async def _handle_codex_native_plan_mode_change(
+        conv_id: str,
+        *,
+        enabled: bool,
+    ) -> Response:
+        state = await _codex_native_bridge_state_for_session(conv_id, action="plan-mode update")
+        if state is None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "codex_native_settings_update_failed",
+                    "detail": "Codex-native plan-mode update requires a loaded Codex bridge.",
+                },
+            )
+        model, effort = await _codex_native_model_and_effort_for_settings_update(conv_id)
+        if model is None:
+            _logger.warning(
+                "Codex-native plan-mode update skipped for %s: current model is unknown",
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "codex_native_settings_update_failed",
+                    "detail": "Codex-native plan-mode update requires a current model.",
+                },
+            )
+        from omnigent.codex_native_bridge import (
+            DeveloperInstructionsReadState,
+            read_codex_config_developer_instructions_state_from_home,
+        )
+
+        _di_read = read_codex_config_developer_instructions_state_from_home(Path(state.codex_home))
+        if _di_read.state is DeveloperInstructionsReadState.UNREADABLE:
+            _logger.warning(
+                "Codex-native plan-mode update skipped for %s: developer_instructions "
+                "config unreadable — refusing to guess and risk wiping live state.",
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "codex_native_settings_update_failed",
+                    "detail": (
+                        "Codex-native plan-mode update requires reading the current "
+                        "developer_instructions config; it could not be read."
+                    ),
+                },
+            )
+        developer_instructions = _di_read.value
+        return await _handle_codex_native_settings_update(
+            conv_id,
+            {
+                "collaborationMode": {
+                    "mode": "plan" if enabled else "default",
+                    "settings": {
+                        "model": model,
+                        "reasoning_effort": effort,
+                        "developer_instructions": developer_instructions,
+                    },
+                },
+            },
+        )
+
+    async def _codex_native_model_options(conv_id: str) -> list[_JsonObject]:
+        from omnigent.codex_native_app_server import (
+            client_for_transport,
+            list_codex_model_options,
+            mark_launch_default,
+        )
+        from omnigent.codex_native_bridge import read_codex_home_config_model
+
+        state = await _codex_native_bridge_state_for_session(
+            conv_id,
+            action="model options",
+            missing_state_log_level=logging.DEBUG,
+        )
+        if state is None:
+            raise _CodexNativeModelOptionsNotReady("Codex-native model options are not ready yet.")
+
+        codex_client = client_for_transport(
+            state.socket_path,
+            client_name="omnigent-codex-native-runner",
+        )
+        try:
+            await codex_client.connect()
+            rows = await list_codex_model_options(codex_client)
+        finally:
+            with contextlib.suppress(Exception):
+                await codex_client.close()
+        active_model = await asyncio.to_thread(
+            read_codex_home_config_model,
+            Path(state.codex_home),
+        )
+        marked = mark_launch_default(rows, active_model)
+        # Write the live account rows back to the shared catalog store so the
+        # pre-launch picker converges to account truth after the first
+        # session — keeping the SHAPE's stored default (a session's own pin
+        # must not become the host-wide default).
+        asyncio.get_running_loop().create_task(
+            _write_back_codex_catalog([dict(row) for row in rows])
+        )
+        return marked
+
+    async def _write_back_codex_catalog(rows: list[_JsonObject]) -> None:
+        try:
+            from omnigent import model_catalog_store
+            from omnigent.codex_native_app_server import (
+                codex_catalog_fingerprint,
+                mark_launch_default,
+                resolve_native_codex_launch,
+            )
+
+            launch = await asyncio.to_thread(resolve_native_codex_launch, model=None)
+            fingerprint = codex_catalog_fingerprint(launch)
+            stored = model_catalog_store.read_catalog("codex-native", fingerprint)
+            stored_default = next(
+                (row.get("id") for row in stored or [] if row.get("isDefault") is True),
+                None,
+            )
+            shaped = mark_launch_default(
+                rows, stored_default if isinstance(stored_default, str) else None
+            )
+            await asyncio.to_thread(
+                model_catalog_store.write_catalog, "codex-native", fingerprint, shaped
+            )
+        except Exception:
+            _logger.debug(
+                "codex model-catalog write-back skipped",
+                exc_info=True,
+                extra={"session_id": runner_primary_session_id()},
+            )
+
+    async def _handle_pi_native_effort_change(
+        conv_id: str,
+        effort: str | None,
+    ) -> Response:
+        from omnigent.pi_native_bridge import (
+            bridge_dir_for_session_id,
+            enqueue_thinking_level_change,
+        )
+        from omnigent.reasoning_effort import to_pi_thinking_level
+
+        if effort is None or not effort.strip():
+            return Response(status_code=204)
+        thinking = to_pi_thinking_level(effort)
+        try:
+            await asyncio.to_thread(
+                enqueue_thinking_level_change,
+                bridge_dir_for_session_id(conv_id),
+                thinking,
+            )
+        except OSError as exc:
+            _logger.warning(
+                "Pi-native effort change failed for session=%s",
+                conv_id,
+                exc_info=True,
+                extra={"session_id": conv_id},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "pi_native_effort_failed",
+                    "detail": _client_safe_error_detail(exc, context="pi-native effort change"),
+                },
+            )
+        return Response(status_code=204)
+
+    async def _handle_pi_native_model_change(
+        conv_id: str,
+        model: str | None,
+    ) -> Response:
+        from omnigent.pi_native_bridge import bridge_dir_for_session_id, enqueue_model_change
+
+        if model is None or not model.strip():
+            return Response(status_code=204)
+        try:
+            await asyncio.to_thread(
+                enqueue_model_change,
+                bridge_dir_for_session_id(conv_id),
+                model.strip(),
+            )
+        except OSError as exc:
+            _logger.warning(
+                "Pi-native model change failed for session=%s",
+                conv_id,
+                exc_info=True,
+                extra={"session_id": conv_id},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "pi_native_model_failed",
+                    "detail": _client_safe_error_detail(exc, context="pi-native model change"),
+                },
+            )
+        return Response(status_code=204)
+
+    async def _teardown_session_terminals(conv_id: str) -> None:
+        from omnigent.entities.session_resources import terminal_resource_id
+        from omnigent.runner.tool_dispatch import _publish_terminal_deleted_event
+
+        terminal_registry = resource_registry.terminal_registry
+        if terminal_registry is None:
+            return
+        terminals = [
+            (entry.terminal_name, entry.session_key)
+            for entry in terminal_registry.list_for_conversation(conv_id)
+        ]
+        for terminal_name, session_key in terminals:
+            terminal_id = terminal_resource_id(terminal_name, session_key)
+            try:
+                await resource_registry.close_terminal(conv_id, terminal_id)
+            except (RuntimeError, OSError):
+                _logger.warning(
+                    "Failed to close terminal %s for session %s during stop",
+                    terminal_id,
+                    conv_id,
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+            _publish_terminal_deleted_event(
+                conversation_id=conv_id,
+                terminal_name=terminal_name,
+                session_key=session_key,
+                publish_event=_publish_event,
+            )
+
+    async def _handle_claude_native_permission_mode_change(
+        conv_id: str,
+        mode: str | None,
+    ) -> Response:
+        """
+        Switch a live claude-native session's permission mode.
+
+        Claude Code can only set the mode at launch (``--permission-mode``)
+        or from its own shift+tab cycle, so the bridge drives that cycle
+        and verifies the pane landed on *mode*. A 200 carries the mode now
+        rendered, which the Omnigent server persists as the session's
+        current mode.
+        """
+        from omnigent.claude_native_bridge import (
+            bridge_dir_for_bridge_id,
+            set_permission_mode,
+        )
+
+        if mode is None or not mode.strip():
+            return Response(status_code=204)
+        bridge_id = await _claude_native_bridge_id_for_session(
+            server_client=server_client,
+            session_id=conv_id,
+        )
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        try:
+            settled = await asyncio.to_thread(
+                set_permission_mode,
+                bridge_dir,
+                mode=mode.strip(),
+                timeout_s=1.0,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_permission_mode_failed",
+                    "detail": _client_safe_error_detail(
+                        exc, context="claude-native permission mode change"
+                    ),
+                },
+            )
+        return JSONResponse(status_code=200, content={"permission_mode": settled})
+
+    async def _handle_claude_native_effort_change(
+        conv_id: str,
+        effort: str | None,
+    ) -> Response:
+        from omnigent.claude_native_bridge import (
+            EFFORT_DIALOG_HINT,
+            bridge_dir_for_bridge_id,
+            inject_slash_command,
+        )
+        from omnigent.reasoning_effort import CLAUDE_EFFORTS
+
+        if effort is None or effort not in CLAUDE_EFFORTS:
+            return Response(status_code=204)
+        bridge_id = await _claude_native_bridge_id_for_session(
+            server_client=server_client,
+            session_id=conv_id,
+        )
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        command = f"/effort {effort}"
+        try:
+            # An effort switch invalidates the prompt cache on a session with
+            # history, so Claude Code asks to confirm; the chat UI cannot render
+            # that TUI dialog, so answer it by its own title.
+            await asyncio.to_thread(
+                inject_slash_command,
+                bridge_dir,
+                command=command,
+                timeout_s=1.0,
+                auto_confirm=True,
+                confirm_hint=EFFORT_DIALOG_HINT,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_effort_failed",
+                    "detail": _client_safe_error_detail(
+                        exc, context="claude-native effort change"
+                    ),
+                },
+            )
+        return Response(status_code=204)
+
+    async def _watch_late_model_dialog(
+        conv_id: str,
+        bridge_dir: Path,
+        expected: set[str],
+    ) -> None:
+        """Answer a ``/model`` confirm dialog that pops after the active turn.
+
+        A mid-turn switch queues in Claude's composer; the confirm dialog
+        renders only when the turn settles — potentially minutes after the
+        injection's own watch and the request's confirm window. This watcher
+        presses Enter ONLY when the model dialog is verifiably on screen
+        (never blind), stops as soon as the statusLine reports one of the
+        expected spellings, and gives up quietly after its budget — the
+        persisted request and the forwarder's verbatim report remain the
+        authoritative record either way.
+        """
+        from omnigent.claude_native_bridge import (
+            SWITCH_MODEL_DIALOG_HINT,
+            confirm_dialog_if_open,
+            read_claude_status_model,
+        )
+
+        deadline = time.monotonic() + _CLAUDE_MODEL_LATE_DIALOG_BUDGET_S
+        while time.monotonic() < deadline:
+            try:
+                current = await asyncio.to_thread(read_claude_status_model, bridge_dir)
+                if current and current in expected:
+                    return
+                await asyncio.to_thread(
+                    confirm_dialog_if_open, bridge_dir, hint=SWITCH_MODEL_DIALOG_HINT
+                )
+            except Exception:
+                _logger.debug(
+                    "late model-dialog watch errored for session=%s",
+                    conv_id,
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+                return
+            await asyncio.sleep(_CLAUDE_MODEL_LATE_DIALOG_POLL_S)
+        _logger.info(
+            "late model-dialog watch for session=%s ended without a confirmed switch",
+            conv_id,
+            extra={"session_id": conv_id},
+        )
+
+    async def _handle_claude_native_model_change(
+        conv_id: str,
+        model: str | None,
+    ) -> Response:
+        from omnigent.claude_model_vocabulary import claude_model_command_arg
+        from omnigent.claude_native import (
+            resolve_claude_native_model_selection,
+        )
+        from omnigent.claude_native_bridge import (
+            SWITCH_MODEL_DIALOG_HINT,
+            bridge_dir_for_bridge_id,
+            confirm_dialog_if_open,
+            inject_slash_command,
+            read_claude_status_model,
+            read_model_env,
+        )
+
+        if model is None or not model.strip():
+            return Response(status_code=204)
+        bridge_id = await _claude_native_bridge_id_for_session(
+            server_client=server_client,
+            session_id=conv_id,
+        )
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        selected_model = model.strip()
+        claude_config = await _resolve_session_claude_launch_config(conv_id)
+        resolved_model = (
+            resolve_claude_native_model_selection(selected_model, claude_config) or selected_model
+        )
+        # ``/model`` takes only this session's own picker vocabulary — its
+        # family aliases and its one custom slot. Typing a bare catalog id
+        # outside it leaves the pane on its old model while this handler
+        # reports success, so fail loud instead. Same translation the routed
+        # turn path and the executor apply.
+        env = read_model_env(bridge_dir) or None
+        model_arg = claude_model_command_arg(resolved_model, env)
+        if model_arg is None:
+            _logger.warning(
+                "claude-native model change: %r has no spelling session=%s accepts (pins=%s)",
+                resolved_model,
+                conv_id,
+                sorted(env or ()),
+                extra={"session_id": conv_id},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_model_unsupported",
+                    "detail": (
+                        f"This Claude terminal cannot switch to {resolved_model}: "
+                        "its /model picker has no spelling for that model."
+                    ),
+                },
+            )
+        command = f"/model {model_arg}"
+        baseline = await asyncio.to_thread(read_claude_status_model, bridge_dir)
+        try:
+            # Accepted trade-off: ``/model <id>`` also saves the pick as the
+            # person's global default in ``~/.claude/settings.json``. Driving
+            # the interactive picker instead avoided that write but needed
+            # ~35s of fragile tmux automation, so the write stands.
+            await asyncio.to_thread(
+                inject_slash_command,
+                bridge_dir,
+                command=command,
+                timeout_s=1.0,
+                auto_confirm=True,
+                confirm_hint=SWITCH_MODEL_DIALOG_HINT,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_model_failed",
+                    "detail": _client_safe_error_detail(exc, context="claude-native model change"),
+                },
+            )
+        # Verify against the statusLine snapshot the forwarder already polls:
+        # Claude rewrites it on every render, including right after ``/model``.
+        # Expected spellings come from this session's own catalog rows (every
+        # row's ``model`` is the harness's own resolution), plus the typed arg
+        # and its selection mapping. Success replies only after the pane
+        # actually switched; the swallowed-dialog case answers non-2xx so the
+        # server surfaces it instead of the row silently claiming the pick.
+        expected = {value for value in (resolved_model, model_arg) if value}
+        for row in _claude_model_options_rows.get(conv_id) or []:
+            if row.get("id") in (selected_model, resolved_model) or row.get("model") in (
+                selected_model,
+                resolved_model,
+            ):
+                row_model = row.get("model")
+                if isinstance(row_model, str) and row_model:
+                    expected.add(row_model)
+        deadline = time.monotonic() + _CLAUDE_MODEL_CONFIRM_TIMEOUT_S
+        while True:
+            current = await asyncio.to_thread(read_claude_status_model, bridge_dir)
+            if current and (current in expected or (baseline and current != baseline)):
+                # The pane switched. When it landed somewhere other than the
+                # expected spelling, the forwarder's verbatim report is the
+                # truth the UI will settle on — the command still took effect.
+                return Response(status_code=204)
+            if baseline is None and current is None:
+                # No statusLine snapshot on either side of the injection: a
+                # live wrapper-managed pane writes one on every render, so
+                # this is a shape without the wrapper — the switch is
+                # unverifiable, not failed. Report success and leave the
+                # forwarder to reconcile the row.
+                _logger.warning(
+                    "claude-native model change for session=%s could not be verified: "
+                    "no statusLine snapshot in %s",
+                    conv_id,
+                    bridge_dir,
+                    extra={"session_id": conv_id},
+                )
+                return Response(status_code=204)
+            # The confirm dialog can render well after the injection's own
+            # short watch (a warm repaint, or a queued command surfacing) —
+            # answer it whenever it shows inside the window.
+            await asyncio.to_thread(
+                confirm_dialog_if_open, bridge_dir, hint=SWITCH_MODEL_DIALOG_HINT
+            )
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(_CLAUDE_MODEL_CONFIRM_POLL_S)
+        if _native_pane_status.get(conv_id) in ("running", "waiting"):
+            # Mid-turn switch: Claude queues the typed command and applies it
+            # when the turn settles — its confirm dialog can pop minutes from
+            # now. Not a failure: answer success, keep a detached watcher on
+            # the late dialog, and let the forwarder's report settle the
+            # picker when the switch actually lands.
+            watcher = asyncio.create_task(
+                _watch_late_model_dialog(conv_id, bridge_dir, expected),
+                name=f"claude-model-dialog-{conv_id}",
+            )
+            _model_dialog_watchers.add(watcher)
+            watcher.add_done_callback(_model_dialog_watchers.discard)
+            _logger.info(
+                "claude-native model change for session=%s is queued behind an active "
+                "turn; watching for the late confirm dialog",
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+            return Response(status_code=204)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "claude_native_model_unconfirmed",
+                "detail": (
+                    f"the terminal did not confirm the switch to {model_arg} within "
+                    f"{_CLAUDE_MODEL_CONFIRM_TIMEOUT_S:.0f}s — a dialog may be open in the pane"
+                ),
+            },
+        )
+
+    async def _handle_cursor_native_model_change(
+        conv_id: str,
+        model: str | None,
+    ) -> Response:
+        from omnigent.cursor_native_bridge import (
+            bridge_dir_for_session_id,
+            inject_model_command,
+        )
+
+        if model is None or not model.strip():
+            return Response(status_code=204)
+        bridge_dir = bridge_dir_for_session_id(conv_id)
+        selected_model = model.strip()
+        expected_display_name = _session_cursor_model_names.get(conv_id, {}).get(selected_model)
+        try:
+            await asyncio.to_thread(
+                inject_model_command,
+                bridge_dir,
+                model=selected_model,
+                expected_display_name=expected_display_name,
+                timeout_s=1.0,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "cursor_native_model_failed",
+                    "detail": _client_safe_error_detail(exc, context="cursor-native model change"),
+                },
+            )
+        return Response(status_code=204)
+
+    async def _handle_kiro_native_model_change(
+        conv_id: str,
+        model: str | None,
+    ) -> Response:
+        from omnigent.kiro_native_bridge import (
+            bridge_dir_for_session_id,
+            inject_model_command,
+        )
+
+        if model is None or not model.strip():
+            return Response(status_code=204)
+        bridge_dir = bridge_dir_for_session_id(conv_id)
+        try:
+            await asyncio.to_thread(
+                inject_model_command,
+                bridge_dir,
+                model=model.strip(),
+                timeout_s=1.0,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "kiro_native_model_failed",
+                    "detail": _client_safe_error_detail(exc, context="kiro-native model change"),
+                },
+            )
+        return Response(status_code=204)
+
+    async def _handle_claude_native_compact(conv_id: str) -> Response:
+        from omnigent.claude_native_bridge import (
+            bridge_dir_for_bridge_id,
+            inject_slash_command,
+        )
+
+        bridge_id = await _claude_native_bridge_id_for_session(
+            server_client=server_client,
+            session_id=conv_id,
+        )
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        try:
+            await asyncio.to_thread(
+                inject_slash_command,
+                bridge_dir,
+                command="/compact",
+                timeout_s=1.0,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_compact_failed",
+                    "detail": _client_safe_error_detail(exc, context="claude-native compact"),
+                },
+            )
+        return Response(status_code=200)
+
+    async def _handle_codex_native_compact(conv_id: str) -> Response:
+        registry = resource_registry.terminal_registry
+        instance = registry.get(conv_id, "codex", "main") if registry is not None else None
+        if instance is None or not instance.running:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "codex_native_compact_failed",
+                    "detail": "Codex terminal is not running; reconnect first.",
+                },
+            )
+
+        socket_path = str(instance.socket_path)
+        target = instance.tmux_target
+
+        try:
+            await asyncio.to_thread(_inject_codex_compact, socket_path, target)
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "codex_native_compact_failed",
+                    "detail": _client_safe_error_detail(exc, context="codex-native compact"),
+                },
+            )
+        return Response(status_code=200)
+
+    async def _handle_opencode_native_compact(conv_id: str) -> Response:
+        from omnigent.opencode_native_bridge import bridge_dir_for_bridge_id, read_bridge_state
+        from omnigent.opencode_native_client import OpenCodeClientError
+
+        server = _AUTO_OPENCODE_SERVERS.get(conv_id)
+        state = read_bridge_state(bridge_dir_for_bridge_id(conv_id))
+        if server is None or state is None or not state.opencode_session_id:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "opencode_native_compact_failed",
+                    "detail": "OpenCode session is not active; reconnect first.",
+                },
+            )
+        client = server.client()
+        try:
+            session = await client.get_session(state.opencode_session_id)
+            messages = await client.list_messages(state.opencode_session_id)
+            provider_id, model_id = _resolve_opencode_compact_model(
+                session, messages, state.model_override
+            )
+            if not provider_id or not model_id:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "opencode_native_compact_failed",
+                        "detail": "Could not resolve a compaction model; try switching the model.",
+                    },
+                )
+            await client.summarize(
+                state.opencode_session_id, provider_id=provider_id, model_id=model_id
+            )
+        except (httpx.HTTPError, OpenCodeClientError, RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "opencode_native_compact_failed",
+                    "detail": _client_safe_error_detail(exc, context="opencode-native compact"),
+                },
+            )
+        finally:
+            await client.aclose()
+        return Response(status_code=200)
+
+    async def _opencode_native_model_options(conv_id: str) -> list[_JsonObject]:
+        from omnigent.opencode_native_app_server import (
+            filtered_server_env,
+            list_opencode_cli_model_options,
+        )
+        from omnigent.opencode_native_bridge import bridge_dir_for_bridge_id, read_bridge_state
+        from omnigent.opencode_native_client import OpenCodeClient
+
+        bridge_dir = bridge_dir_for_bridge_id(conv_id)
+        state = read_bridge_state(bridge_dir)
+        if state is None or not state.server_base_url:
+            raise _CodexNativeModelOptionsNotReady("OpenCode-native app-server is not ready yet.")
+
+        cli_env = filtered_server_env(
+            bridge_dir=bridge_dir,
+            auth_secret=state.auth_secret or "",
+        )
+        try:
+            return await asyncio.to_thread(list_opencode_cli_model_options, env=cli_env)
+        except Exception as exc:  # noqa: BLE001 - fall back to the server catalog.
+            _logger.debug(
+                "OpenCode CLI model list failed for %s: %r",
+                conv_id,
+                exc,
+                extra={"session_id": conv_id},
+            )
+
+        client = OpenCodeClient(
+            base_url=state.server_base_url,
+            headers=state.auth_headers(),
+        )
+        try:
+            return await client.list_models()
+        finally:
+            await client.aclose()
+
+    async def _handle_opencode_native_model_change(conv_id: str, model: str | None) -> Response:
+        from omnigent.opencode_native_bridge import (
+            bridge_dir_for_bridge_id,
+            update_model_override,
+        )
+
+        updated = await asyncio.to_thread(
+            update_model_override, bridge_dir_for_bridge_id(conv_id), model
+        )
+        return Response(status_code=200 if updated else 204)
+
+    async def _handle_opencode_native_clear(conv_id: str) -> Response:
+        if _session_harness_name(conv_id) != "opencode-native":
+            return Response(status_code=204)
+        if server_client is not None:
+            with contextlib.suppress(httpx.HTTPError):
+                await server_client.patch(
+                    f"/v1/sessions/{urllib.parse.quote(conv_id, safe='')}",
+                    json={"external_session_id": None},
+                    timeout=10.0,
+                )
+        try:
+            spec = await _resolve_session_agent_spec(conv_id)
+        except OmnigentError:
+            spec = None
+        try:
+            await _auto_create_opencode_terminal(
+                conv_id,
+                resource_registry,
+                _publish_event,
+                agent_spec=spec,
+                server_client=server_client,
+                ensure_comment_relay=_ensure_comment_relay_started,
+            )
+        except Exception as exc:  # noqa: BLE001 - report relaunch failure to caller.
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "opencode_native_clear_failed",
+                    "detail": _client_safe_error_detail(exc, context="opencode-native clear"),
+                },
+            )
+        return Response(status_code=200)
+
+    async def _handle_cursor_native_compact(conv_id: str) -> Response:
+        from omnigent.cursor_native_bridge import bridge_dir_for_session_id, inject_user_message
+
+        bridge_dir = bridge_dir_for_session_id(conv_id)
+        _publish_event(conv_id, {"type": "response.compaction.in_progress", "task_id": conv_id})
+        try:
+            await asyncio.to_thread(
+                inject_user_message,
+                bridge_dir,
+                content="/summarize",
+                timeout_s=1.0,
+            )
+        except (RuntimeError, ValueError, OSError) as exc:
+            _publish_event(conv_id, {"type": "response.compaction.failed", "task_id": conv_id})
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "cursor_native_compact_failed",
+                    "detail": _client_safe_error_detail(exc, context="cursor-native compact"),
+                },
+            )
+        return Response(status_code=200)
+
+    async def _handle_pi_native_compact(conv_id: str) -> Response:
+        from omnigent.pi_native_bridge import bridge_dir_for_session_id, enqueue_compact
+
+        try:
+            await asyncio.to_thread(
+                enqueue_compact,
+                bridge_dir_for_session_id(conv_id),
+            )
+        except OSError as exc:
+            _logger.warning(
+                "Pi-native compact failed for session=%s",
+                conv_id,
+                exc_info=True,
+                extra={"session_id": conv_id},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "pi_native_compact_failed",
+                    "detail": _client_safe_error_detail(exc, context="pi-native compact"),
+                },
+            )
+        return Response(status_code=200)
+
+    def _inject_codex_compact(socket_path: str, target: str) -> None:
+        from omnigent.claude_native_bridge import _run_tmux
+
+        _run_tmux(socket_path, "send-keys", "-t", target, "C-u")
+        _run_tmux(socket_path, "send-keys", "-l", "-t", target, "/compact")
+        _run_tmux(socket_path, "send-keys", "-t", target, "Enter")
+
+    async def _handle_hermes_native_compact(conv_id: str) -> Response:
+        from omnigent.hermes_native_bridge import (
+            bridge_dir_for_session_id,
+            inject_compress_command,
+        )
+
+        bridge_dir = bridge_dir_for_session_id(conv_id)
+        try:
+            await asyncio.to_thread(inject_compress_command, bridge_dir, timeout_s=1.0)
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "hermes_native_compact_failed",
+                    "detail": _client_safe_error_detail(exc, context="hermes-native compact"),
+                },
+            )
+        return Response(status_code=200)
+
+    async def _handle_qwen_native_compact(conv_id: str) -> Response:
+        from omnigent.qwen_native_bridge import bridge_dir_for_session_id, submit_user_message
+
+        bridge_dir = bridge_dir_for_session_id(conv_id)
+        _publish_event(conv_id, {"type": "response.compaction.in_progress", "task_id": conv_id})
+        try:
+            await asyncio.to_thread(submit_user_message, bridge_dir, content="/compress")
+        except (RuntimeError, OSError) as exc:
+            _publish_event(conv_id, {"type": "response.compaction.failed", "task_id": conv_id})
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "qwen_native_compact_failed",
+                    "detail": _client_safe_error_detail(exc, context="qwen-native compact"),
+                },
+            )
+        return Response(status_code=200)
+
+    async def _handle_claude_native_cost_popup(
+        conv_id: str,
+        elicitation_id: str,
+        message: str,
+        policy_name: str | None = None,
+    ) -> Response:
+        from omnigent.claude_native_bridge import (
+            bridge_dir_for_bridge_id,
+            display_cost_approval_popup,
+        )
+
+        bridge_id = await _claude_native_bridge_id_for_session(
+            server_client=server_client,
+            session_id=conv_id,
+        )
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        config_file = await _native_cost_popup_config_file(conv_id, "claude-native")
+        try:
+            await asyncio.to_thread(
+                display_cost_approval_popup,
+                bridge_dir,
+                session_id=conv_id,
+                elicitation_id=elicitation_id,
+                message=message,
+                policy_name=policy_name,
+                timeout_s=1.0,
+                config_file=config_file,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_cost_popup_failed",
+                    "detail": _client_safe_error_detail(exc, context="claude-native cost popup"),
+                },
+            )
+        return Response(status_code=204)
+
+    async def _handle_codex_native_cost_popup(
+        conv_id: str,
+        elicitation_id: str,
+        message: str,
+        policy_name: str | None = None,
+    ) -> Response:
+        from omnigent.native_cost_popup import launch_cost_popup
+
+        registry = resource_registry.terminal_registry
+        instance = registry.get(conv_id, "codex", "main") if registry is not None else None
+        if instance is None or not instance.running:
+            return Response(status_code=204)
+        config_file = await _native_cost_popup_config_file(conv_id, "codex-native")
+        try:
+            await asyncio.to_thread(
+                launch_cost_popup,
+                str(instance.socket_path),
+                instance.tmux_target,
+                config_file,
+                session_id=conv_id,
+                elicitation_id=elicitation_id,
+                message=message,
+                policy_name=policy_name,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "codex_native_cost_popup_failed",
+                    "detail": _client_safe_error_detail(exc, context="codex-native cost popup"),
+                },
+            )
+        return Response(status_code=204)
+
+    async def _handle_opencode_native_cost_popup(
+        conv_id: str,
+        elicitation_id: str,
+        message: str,
+        policy_name: str | None = None,
+    ) -> Response:
+        from omnigent.native_cost_popup import launch_cost_popup
+
+        registry = resource_registry.terminal_registry
+        instance = registry.get(conv_id, "opencode", "main") if registry is not None else None
+        if instance is None or not instance.running:
+            return Response(status_code=204)
+        config_file = await _native_cost_popup_config_file(conv_id, "opencode-native")
+        try:
+            await asyncio.to_thread(
+                launch_cost_popup,
+                str(instance.socket_path),
+                instance.tmux_target,
+                config_file,
+                session_id=conv_id,
+                elicitation_id=elicitation_id,
+                message=message,
+                policy_name=policy_name,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "opencode_native_cost_popup_failed",
+                    "detail": _client_safe_error_detail(exc, context="opencode-native cost popup"),
+                },
+            )
+        return Response(status_code=204)
+
+    async def _handle_opencode_native_blocked_notice(
+        conv_id: str,
+        message: str,
+        policy_name: str | None = None,
+    ) -> Response:
+        from omnigent.native_cost_popup import launch_blocked_notice
+
+        registry = resource_registry.terminal_registry
+        instance = registry.get(conv_id, "opencode", "main") if registry is not None else None
+        if instance is None or not instance.running:
+            return Response(status_code=204)
+        try:
+            await asyncio.to_thread(
+                launch_blocked_notice,
+                str(instance.socket_path),
+                instance.tmux_target,
+                message=message,
+                policy_name=policy_name,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "opencode_native_blocked_notice_failed",
+                    "detail": _client_safe_error_detail(
+                        exc, context="opencode-native blocked notice"
+                    ),
+                },
+            )
+        return Response(status_code=204)
+
+    async def _native_cost_popup_config_file(conv_id: str, harness: str) -> Path:
+        from omnigent.cli_auth import databricks_request_headers
+        from omnigent.opencode_native_bridge import write_cost_popup_config
+        from omnigent.runner._entry import _make_auth_token_factory
+
+        if harness == "claude-native":
+            from omnigent import claude_native_bridge as _cnb
+
+            bridge_id = await _claude_native_bridge_id_for_session(
+                server_client=server_client, session_id=conv_id
+            )
+            bridge_dir = _cnb.bridge_dir_for_bridge_id(bridge_id)
+        elif harness == "opencode-native":
+            from omnigent.opencode_native_bridge import (
+                bridge_dir_for_bridge_id as _oc_bridge_dir,
+            )
+
+            bridge_dir = _oc_bridge_dir(conv_id)
+        else:  # codex-native
+            from omnigent import codex_native_bridge as _cxb
+
+            bridge_dir = _cxb.bridge_dir_for_bridge_id(conv_id)
+
+        _server_url = _required_runner_env("RUNNER_SERVER_URL")
+        _factory = _make_auth_token_factory()
+        _token = _factory() if _factory is not None else None
+        return await asyncio.to_thread(
+            write_cost_popup_config,
+            bridge_dir,
+            ap_server_url=_server_url,
+            ap_auth_headers=databricks_request_headers(_server_url, bearer_token=_token),
+        )
+
+    async def _repop_pending_cost_popup_on_attach(
+        conv_id: str,
+        socket_path: str,
+        tmux_target: str,
+    ) -> None:
+        harness = _session_harness_name(conv_id)
+        if harness not in ("claude-native", "codex-native", "opencode-native"):
+            return
+        from omnigent.native_cost_popup import launch_cost_popup, wait_for_tmux_client
+
+        attached = await asyncio.to_thread(
+            wait_for_tmux_client, socket_path, tmux_target, timeout_s=5.0
+        )
+        if not attached:
+            return
+        try:
+            resp = await server_client.get(f"/v1/sessions/{conv_id}", timeout=10.0)
+        except httpx.HTTPError:
+            return
+        if resp.status_code != 200:
+            return
+        pending = resp.json().get("pending_elicitations") or []
+        approval = next(
+            (
+                e
+                for e in pending
+                if isinstance(e, dict)
+                and isinstance(e.get("params"), dict)
+                and e["params"].get("phase") in ("request", "tool_call", "llm_request")
+            ),
+            None,
+        )
+        if approval is None:
+            return
+        elicitation_id = approval.get("elicitation_id")
+        if not isinstance(elicitation_id, str) or not elicitation_id:
+            return
+        message = approval["params"].get("message") or "Approval required"
+        policy_name = approval["params"].get("policy_name")
+        config_file = await _native_cost_popup_config_file(conv_id, harness)
+        await asyncio.to_thread(
+            launch_cost_popup,
+            socket_path,
+            tmux_target,
+            config_file,
+            session_id=conv_id,
+            elicitation_id=elicitation_id,
+            message=message,
+            policy_name=policy_name if isinstance(policy_name, str) and policy_name else None,
+        )
+
+    def _begin_turn_slot(conv_id: str) -> None:
+        """Bind the ``None`` sentinel and stamp a fresh epoch for the new turn.
+
+        Must be used instead of a bare ``_active_turns[conv] = None`` so recovery can detect
+        a replacement turn that ran and finished during a teardown await.
+        """
+        from omnigent.runner.os_shell_lifecycle import shell_lifecycle
+
+        shell_lifecycle.resume(conv_id)
+        _active_turns[conv_id] = None
+        epoch = next(_turn_epoch_seq)
+        _turn_bind_epoch[conv_id] = epoch
+        _turn_bound_at[conv_id] = time.monotonic()
+        # The parent's dispatch handle can now name this turn: a cancel that
+        # carries the epoch is a no-op once a newer turn has bound the slot.
+        entry = _subagent_work_by_child.get(conv_id)
+        if entry is not None and entry.status in ("launching", "running", "waiting"):
+            entry.turn_epoch = epoch
+
+    def _release_live_turn_markers(conv_id: str) -> None:
+        """Clear ``_live_response_id`` and the process-manager in-flight marker atomically.
+
+        The two stores represent one fact; clearing only one leaves the idle reaper stuck.
+        """
+        _live_response_id.pop(conv_id, None)
+        if process_manager is not None:
+            process_manager.clear_in_flight(conv_id)
+
+    def _sweep_dead_turn_slot(conv_id: str, occupant: asyncio.Task[None] | None) -> bool:
+        """Remove a completed turn and all its per-turn tokens together (identity-guarded).
+
+        Returns ``True`` if swept, ``False`` if a newer turn already owns the slot.
+        """
+        if _active_turns.get(conv_id) is not occupant:
+            return False
+        _active_turns.pop(conv_id, None)
+        _release_live_turn_markers(conv_id)
+        _interrupted_sessions.discard(conv_id)
+        return True
+
+    def _orphaned_turn_reason(conv_id: str) -> str | None:
+        """
+        Why *conv_id*'s turn slot is an orphan, or ``None`` when it is live.
+
+        Two shapes. A finished ``asyncio.Task`` left in the slot is a corpse.
+        A stream-mode ``None`` sentinel with no live response id and no harness
+        turn in flight, bound longer than :data:`_ORPHAN_GRACE_S` ago, belongs
+        to an AP request that is gone: nothing will ever end it, every later
+        message would buffer forever, and the server shows ``running`` with
+        ``active_response_id=null``.
+
+        :param conv_id: Session/conversation identifier.
+        :returns: A short machine reason, or ``None``.
+        """
+        if conv_id not in _active_turns:
+            return None
+        occupant = _active_turns.get(conv_id)
+        if isinstance(occupant, asyncio.Task):
+            return "dead_task" if occupant.done() else None
+        if conv_id in _live_response_id:
+            return None
+        if process_manager is not None and process_manager.has_active_turn(conv_id):
+            return None
+        # Only a slot bound through _begin_turn_slot carries a bind time; a slot
+        # set by another path is left alone (conservative: never sweep what we
+        # cannot date), and a recent bind is still inside its grace period.
+        bound_at = _turn_bound_at.get(conv_id)
+        if bound_at is None or time.monotonic() - bound_at < _ORPHAN_GRACE_S:
+            return None
+        return "no_live_response"
+
+    def _reconcile_orphaned_turn(conv_id: str, *, trigger: str = "message") -> bool:
+        """
+        Sweep an orphaned turn slot and make the session resumable.
+
+        Publishes a terminal ``failed`` with ``code="orphaned_turn"`` (the honest
+        edge: the turn produced nothing and nobody owns it), refuses its pending
+        approvals, and reports the child's dispatch as failed so the parent can
+        re-send instead of cancelling a phantom by hand.
+
+        :param conv_id: Session/conversation identifier.
+        :param trigger: What noticed the orphan, for the log.
+        :returns: ``True`` if a slot was swept.
+        """
+        reason = _orphaned_turn_reason(conv_id)
+        if reason is None:
+            return False
+        occupant = _active_turns.get(conv_id)
+        if not _sweep_dead_turn_slot(conv_id, occupant):
+            return False
+        _turn_bound_at.pop(conv_id, None)
+        pending_approvals.cancel_session(conv_id)
+        _logger.warning(
+            "orphaned turn reconciled for %s (%s, trigger=%s)",
+            conv_id,
+            reason,
+            trigger,
+            extra={"session_id": conv_id},
+        )
+        _publish_turn_status(
+            conv_id,
+            "failed",
+            error={
+                "code": "orphaned_turn",
+                "message": (
+                    f"turn had no live response or harness process ({reason}); "
+                    "reconciled so the session can continue"
+                ),
+            },
+        )
+        _mark_subagent_terminal_and_wake(
+            conv_id,
+            status="failed",
+            output=(
+                f"Error: sub-agent turn was orphaned ({reason}) and reconciled; "
+                "re-send to continue"
+            ),
+        )
+        return True
+
+    global _orphan_reconciler
+    _orphan_reconciler = _reconcile_orphaned_turn
+    app.state.reconcile_orphaned_turn = _reconcile_orphaned_turn
+
+    _watchdog_state: dict[str, object] = {"task": None}
+    _stall_warned: set[str] = set()
+
+    def _subagent_watchdog_tick(*, now: float | None = None) -> dict[str, int]:
+        """One supervision sweep over the runner's child work entries.
+
+        Reconciles orphaned child turns (a dead task or a lost stream that never
+        published a terminal status) and, once per child, tells the parent about
+        a child that has been running longer than ``OMNIGENT_SUBAGENT_STALL_S``
+        so it can peek, re-fetch or cancel instead of waiting forever.
+
+        :param now: Unix time override for tests.
+        :returns: Counts of reconciled turns and stall notices delivered.
+        """
+        now_ts = time.time() if now is None else now
+        reconciled = 0
+        warned = 0
+        for child_id, entry in list(_subagent_work_by_child.items()):
+            if entry.status in _SUBAGENT_TERMINAL_STATUSES:
+                _stall_warned.discard(child_id)
+                continue
+            try:
+                if _reconcile_orphaned_turn(child_id, trigger="watchdog"):
+                    reconciled += 1
+                    continue
+            except Exception:
+                _logger.warning(
+                    "watchdog: orphan reconciliation failed for %s", child_id, exc_info=True
+                )
+            running_s = now_ts - entry.created_at
+            if (
+                _SUBAGENT_STALL_S <= 0
+                or child_id in _stall_warned
+                or running_s <= _SUBAGENT_STALL_S
+            ):
+                continue
+            inbox = _session_inboxes_ref.get(entry.parent_session_id)
+            if inbox is None:
+                continue
+            inbox.put_nowait(
+                {
+                    "type": "sub_agent",
+                    "work_id": entry.work_id,
+                    "task_id": child_id,
+                    "handle_id": child_id,
+                    "conversation_id": child_id,
+                    "tool_name": entry.agent,
+                    "agent": entry.agent,
+                    "title": entry.title,
+                    "status": "stalled",
+                    "output": (
+                        f"running for {int(running_s // 60)} min without a terminal result; "
+                        "inspect it with sys_session_peek or sys_task_result, or cancel it with "
+                        f"sys_cancel_task (work_id {entry.work_id})"
+                    ),
+                }
+            )
+            _stall_warned.add(child_id)
+            warned += 1
+        return {"reconciled": reconciled, "stall_warnings": warned}
+
+    async def _subagent_watchdog_loop() -> None:
+        while True:
+            await asyncio.sleep(_SUBAGENT_WATCHDOG_S)
+            try:
+                _subagent_watchdog_tick()
+            except Exception:
+                _logger.exception("sub-agent watchdog tick failed")
+
+    def _ensure_subagent_watchdog() -> None:
+        """Start the periodic sweep once an event loop is running (idempotent)."""
+        if _SUBAGENT_WATCHDOG_S <= 0:
+            return
+        task = _watchdog_state.get("task")
+        if isinstance(task, asyncio.Task) and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        _watchdog_state["task"] = loop.create_task(
+            _subagent_watchdog_loop(), name="subagent-watchdog"
+        )
+
+    app.state.subagent_watchdog_tick = _subagent_watchdog_tick
+    app.state.ensure_subagent_watchdog = _ensure_subagent_watchdog
+
+    def _persist_limit_wait(
+        conv_id: str,
+        agent_id: str,
+        *,
+        resume_at: float,
+        attempts: int,
+        error: Mapping[str, str],
+    ) -> None:
+        """
+        Record a pending wait so a restarted runner can honour it.
+
+        Best-effort: a state file that cannot be written must not take the
+        turn down — the in-process timer still runs; only restart fidelity is
+        lost, and that is logged.
+
+        :param conv_id: Session/conversation identifier.
+        :param agent_id: The session's agent id (needed to re-initialize).
+        :param resume_at: Unix time at which the turn may be re-driven.
+        :param attempts: Resumes spent including the one being scheduled.
+        :param error: The normalized provider-limit error.
+        """
+        record = PendingLimitWait(
+            session_id=conv_id,
+            agent_id=agent_id,
+            resume_at=resume_at,
+            attempts=attempts,
+            resets_at=str(error.get("resets_at") or ""),
+            message=str(error.get("message") or ""),
+            recorded_at=time.time(),
+        )
+        _persisted_limit_waits[conv_id] = record
+        try:
+            record_pending_wait(record, provider_limit_state_path)
+        except OSError:
+            _logger.warning(
+                "could not persist the provider-limit wait for %s; it will not "
+                "survive a runner restart",
+                conv_id,
+                exc_info=True,
+                extra={"session_id": conv_id},
+            )
+
+    def _forget_limit_wait(conv_id: str) -> None:
+        """
+        Drop a session's pending wait from memory and from the state file.
+
+        :param conv_id: Session/conversation identifier.
+        """
+        _limit_waits_in_flight.pop(conv_id, None)
+        if _persisted_limit_waits.pop(conv_id, None) is None:
+            return
+        try:
+            clear_pending_wait(conv_id, provider_limit_state_path)
+        except OSError:
+            _logger.warning(
+                "could not clear the persisted provider-limit wait for %s",
+                conv_id,
+                exc_info=True,
+                extra={"session_id": conv_id},
+            )
+
+    def _restore_limit_wait_on_init(
+        session_id: str, agent_id: str, body: _JsonObject
+    ) -> str | None:
+        """
+        Honour a provider-limit wait when a session is (re)initialized.
+
+        Two sources: a wait this process already holds (the server re-sent
+        session-init after ITS restart) and a wait a previous runner process
+        persisted (this runner restarted; the server re-initializes its bound
+        sessions on reconnect). Either way the session stays ``waiting``
+        until the recorded reset moment and the resume then re-drives the
+        unanswered turn from the persisted history — the same body shape
+        crash-recovery uses — instead of crash-recovery hammering a provider
+        that is most likely still limited. A spent budget fails the session
+        terminally instead.
+
+        :param session_id: Session/conversation identifier.
+        :param agent_id: The agent id from the init body.
+        :param body: The init body (``model`` is reused for the recovery turn).
+        :returns: ``"waiting"`` when the session is held, ``"failed"`` when
+            the budget was spent, ``None`` when nothing is pending.
+        """
+        if session_id in _limit_waits_in_flight:
+            return "waiting"
+        record = _persisted_limit_waits.get(session_id)
+        if record is None:
+            return None
+        error: dict[str, str] = {
+            "code": PROVIDER_LIMIT_CODE,
+            "message": record.message or "provider session limit reached",
+        }
+        if record.resets_at:
+            error["resets_at"] = record.resets_at
+        _provider_limit_attempts[session_id] = record.attempts
+        if record.attempts >= _PROVIDER_LIMIT_MAX_RESUME_ATTEMPTS:
+            _logger.warning(
+                "provider-limit resume budget was spent before the restart for %s; "
+                "failing the turn",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            _forget_limit_wait(session_id)
+            _publish_turn_status(session_id, "failed", error=error)
+            return "failed"
+        delay = max(0.0, record.resume_at - time.time())
+        recovery_body: _JsonObject = {"agent_id": agent_id, "model": body.get("model", agent_id)}
+        _pending_turn_bodies[session_id] = recovery_body
+        _limit_waits_in_flight[session_id] = error
+        _logger.info(
+            "session %s re-initialized with a pending provider-limit wait; holding %.0fs "
+            "before auto-resume (attempt %d/%d already spent)",
+            session_id,
+            delay,
+            record.attempts,
+            _PROVIDER_LIMIT_MAX_RESUME_ATTEMPTS,
+            extra={"session_id": session_id},
+        )
+        _schedule_provider_limit_resume(
+            session_id, recovery_body, delay, _turn_bind_epoch.get(session_id, 0)
+        )
+        _publish_turn_status(session_id, "waiting", error=error)
+        return "waiting"
+
+    def _schedule_provider_limit_resume(
+        conv_id: str,
+        body: _JsonObject,
+        delay_seconds: float,
+        expected_epoch: int,
+    ) -> None:
+        """
+        Schedule one bounded auto-resume of a provider-limited turn.
+
+        Sleeps *delay_seconds* (the parsed reset moment, already clamped by
+        :func:`seconds_until_reset`), then re-drives the captured turn body the
+        same way a recovered turn is launched. The re-drive is a compare-and-
+        swap on the turn generation: it happens only if no turn is active AND
+        ``_turn_bind_epoch`` still equals *expected_epoch* (the epoch of the
+        turn that hit the limit) AND the captured body is still the pending
+        one. A newer turn that started — even one that already finished —
+        bumped the epoch, so a superseded request can never run again after
+        the user moved on. Registered in :data:`_session_timers` so a session
+        delete or shutdown cancels it.
+
+        :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :param body: The turn input to replay once the limit resets.
+        :param delay_seconds: Seconds to wait before resuming.
+        :param expected_epoch: ``_turn_bind_epoch`` value at scheduling time.
+        """
+        timer_id = _provider_limit_timer_id(conv_id)
+
+        async def _resume() -> None:
+            try:
+                await asyncio.sleep(delay_seconds)
+                superseded = (
+                    conv_id in _active_turns
+                    or _turn_bind_epoch.get(conv_id, 0) != expected_epoch
+                    or _pending_turn_bodies.get(conv_id) is not body
+                )
+                if superseded:
+                    _logger.info(
+                        "provider-limit resume for %s superseded by a newer turn (epoch %s -> %s)",
+                        conv_id,
+                        expected_epoch,
+                        _turn_bind_epoch.get(conv_id, 0),
+                        extra={"session_id": conv_id},
+                    )
+                    if _pending_turn_bodies.get(conv_id) is body:
+                        _pending_turn_bodies.pop(conv_id, None)
+                    _forget_limit_wait(conv_id)
+                    return
+                # Consumed: _run_turn_bg re-captures it for the replayed turn. The
+                # wait is over; a still-limited provider records a fresh one.
+                _pending_turn_bodies.pop(conv_id, None)
+                _forget_limit_wait(conv_id)
+                _logger.info(
+                    "auto-resuming session %s after provider-limit reset wait",
+                    conv_id,
+                    extra={"session_id": conv_id},
+                )
+                _begin_turn_slot(conv_id)
+                _publish_turn_status(conv_id, "running")
+                _turn_task = asyncio.create_task(
+                    _run_turn_bg(body, conv_id),
+                    name=f"turn-limit-resume-{conv_id}",
+                )
+                _active_turns[conv_id] = _turn_task
+                _turn_task.add_done_callback(_background_tasks.discard)
+                _background_tasks.add(_turn_task)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.warning(
+                    "provider-limit auto-resume failed for %s",
+                    conv_id,
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+            finally:
+                unregister_timer(conv_id, timer_id)
+
+        loop = asyncio.get_running_loop()
+        register_timer(conv_id, timer_id, loop.create_task(_resume(), name=timer_id))
+
+    def _begin_provider_limit_wait(
+        conv_id: str,
+        normalized_error: Mapping[str, str],
+    ) -> bool:
+        """
+        Decide whether a provider-limit failure waits (non-terminal) or fails.
+
+        :param conv_id: Session/conversation identifier.
+        :param normalized_error: The :func:`_normalize_turn_error` result whose
+            ``code`` is :data:`PROVIDER_LIMIT_CODE`.
+        :returns: ``True`` when the session should transition to ``waiting``
+            and a bounded auto-resume was scheduled; ``False`` when it should
+            fall through to a terminal ``failed`` — the resume budget is spent,
+            no turn body was captured to replay, the limit message no longer
+            classifies, or there is no running loop to schedule on.
+        """
+        attempts = _provider_limit_attempts.get(conv_id, 0)
+        if attempts >= _PROVIDER_LIMIT_MAX_RESUME_ATTEMPTS:
+            _logger.warning(
+                "provider-limit auto-resume budget exhausted for %s after %d attempt(s); "
+                "failing the turn",
+                conv_id,
+                attempts,
+                extra={"session_id": conv_id},
+            )
+            _forget_limit_wait(conv_id)
+            return False
+        body = _pending_turn_bodies.get(conv_id)
+        if body is None:
+            return False
+        info = classify_provider_limit(normalized_error.get("message", ""))
+        if info is None:
+            return False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        delay = seconds_until_reset(info, datetime.now(UTC))
+        expected_epoch = _turn_bind_epoch.get(conv_id, 0)
+        _provider_limit_attempts[conv_id] = attempts + 1
+        _logger.info(
+            "session %s hit a provider limit (resets %s); waiting %.0fs before auto-resume "
+            "(attempt %d/%d)",
+            conv_id,
+            normalized_error.get("resets_at") or "unknown",
+            delay,
+            attempts + 1,
+            _PROVIDER_LIMIT_MAX_RESUME_ATTEMPTS,
+            extra={"session_id": conv_id},
+        )
+        _schedule_provider_limit_resume(conv_id, body, delay, expected_epoch)
+        _limit_waits_in_flight[conv_id] = dict(normalized_error)
+        raw_agent = body.get("agent_id")
+        agent_for_record = _session_agent_ids.get(conv_id) or (
+            raw_agent if isinstance(raw_agent, str) else ""
+        )
+        _persist_limit_wait(
+            conv_id,
+            agent_for_record,
+            resume_at=time.time() + delay,
+            attempts=attempts + 1,
+            error=normalized_error,
+        )
+        return True
+
+    def _on_proxy_stream_end(
+        conv_id: str,
+        *,
+        error: dict[str, Any] | None = None,
+        owner_response_id: str | None = None,
+    ) -> None:
+        # Stale-finalizer guard: when owner_response_id no longer matches the live response,
+        # a newer turn has taken over — skip all conversation-state mutations.
+        if owner_response_id is not None and _live_response_id.get(conv_id) != owner_response_id:
+            _logger.debug(
+                "proxy stream end for %s ignored: response %s superseded by %s",
+                conv_id,
+                owner_response_id,
+                _live_response_id.get(conv_id),
+                extra={"session_id": conv_id},
+            )
+            return
+
+        _active_turns.pop(conv_id, None)
+        _release_live_turn_markers(conv_id)
+        # Transport-loss ending desyncs harness from runner; flag for clean rebind.
+        if error is not None and error.get("code") == "connection_error":
+            _desynced_sessions.add(conv_id)
+        has_buffered = bool(_session_message_buffers.get(conv_id))
+        was_interrupted = conv_id in _interrupted_sessions
+        # Suppress terminal only if desync recovery claimed the token for THIS generation's epoch.
+        _suppress_status = _desync_terminalized.get(conv_id) == _turn_bind_epoch.get(conv_id, 0)
+        if _suppress_status:
+            _desync_terminalized.pop(conv_id, None)
+        # A provider session/usage limit is not a broken turn: the session
+        # holds in ``waiting`` and the same turn is re-driven after the reset
+        # (dogfood F7). Set only when that wait was actually scheduled.
+        limit_wait = False
+        if was_interrupted:
+            _interrupted_sessions.discard(conv_id)
+            _append_cancellation_items(conv_id)
+            if not has_buffered and not _suppress_status:
+                _publish_turn_status(conv_id, "idle")
+        elif error is not None:
+            normalized_error = _normalize_turn_error(error)
+            if normalized_error.get("code") == PROVIDER_LIMIT_CODE and _begin_provider_limit_wait(
+                conv_id, normalized_error
+            ):
+                limit_wait = True
+                if not _suppress_status:
+                    _publish_turn_status(conv_id, "waiting", error=normalized_error)
+            elif not _suppress_status:
+                _publish_turn_status(conv_id, "failed", error=normalized_error)
+        else:
+            # A clean completion refunds the provider-limit resume budget.
+            _provider_limit_attempts.pop(conv_id, None)
+            if not has_buffered and not _suppress_status:
+                children = _subagent_work_by_parent.get(conv_id, set())
+                has_running_children = any(
+                    (e := _subagent_work_by_child.get(c)) is not None
+                    and e.status in ("launching", "running", "waiting")
+                    for c in children
+                )
+                _publish_turn_status(conv_id, "waiting" if has_running_children else "idle")
+        if not limit_wait:
+            # The turn is over for good (or failed for another reason): nothing
+            # is left to replay, so the user's input is not kept around and no
+            # wait remains to survive a restart.
+            _pending_turn_bodies.pop(conv_id, None)
+            _forget_limit_wait(conv_id)
+        if was_interrupted:
+            if conv_id in _desynced_sessions and not has_buffered:
+                # This turn was torn down by desync recovery (which sets the
+                # interrupt marker to unwind the harness), NOT by a user
+                # interrupt — and it publishes a terminal desync ``failed``. Report
+                # the sub-agent FAILED so the parent wake/result matches that
+                # ``failed``, rather than a contradictory ``cancelled``.
+                _mark_subagent_terminal_and_wake(
+                    conv_id,
+                    status="failed",
+                    output="Error: sub-agent turn failed: runner turn-context desync.",
+                )
+            else:
+                _mark_subagent_terminal_and_wake(
+                    conv_id,
+                    status="cancelled",
+                    output="[System: sub-agent interrupted]",
+                )
+        elif error is not None and not limit_wait:
+            failure_text = f"Error: sub-agent turn failed: {error.get('message', 'unknown')}"
+            partial = (
+                None if _is_native_harness(conv_id) else _extract_last_assistant_text(conv_id)
+            )
+            if isinstance(partial, str) and partial.strip():
+                # Preserved, clearly labelled as not-a-result: the parent can
+                # salvage or judge it instead of re-running from scratch.
+                failure_text += (
+                    "\n\n[Last assistant text in the child's transcript before the failure — "
+                    "partial, not a result]\n" + partial[-_PARTIAL_OUTPUT_CAP:]
+                )
+            _mark_subagent_terminal_and_wake(
+                conv_id,
+                status="failed",
+                output=failure_text,
+            )
+        elif not _is_native_harness(conv_id) and not has_buffered:
+            _final_text = _extract_last_assistant_text(conv_id)
+            if _final_text is None or not _final_text.strip():
+                # The parent cannot act on "completed" with nothing to read:
+                # a turn that ended without any assistant text (lost final
+                # answer, empty upstream reply) is reported as a failure it
+                # can retry, not as a success it will mistake for a result.
+                _mark_subagent_terminal_and_wake(
+                    conv_id,
+                    status="failed",
+                    output=(
+                        "Error: sub-agent turn ended without a result (no assistant text); "
+                        "re-send the task or inspect the child's transcript"
+                    ),
+                )
+            else:
+                _mark_subagent_terminal_and_wake(
+                    conv_id,
+                    status="completed",
+                    output=_final_text,
+                )
+        try:
+            loop = asyncio.get_running_loop()
+            _cont = loop.create_task(
+                _check_and_start_next_turn(conv_id),
+            )
+            _cont.add_done_callback(_background_tasks.discard)
+            _background_tasks.add(_cont)
+        except RuntimeError:
+            pass
+
+    async def _cancel_active_turn(
+        conv_id: str, expected_task: asyncio.Task[None] | None = None
+    ) -> bool:
+        turn_task = _active_turns.get(conv_id)
+        if not isinstance(turn_task, asyncio.Task):
+            return False
+        if turn_task.done():
+            # A completed generation left in the slot is a CORPSE (same class as
+            # _cancel_inprocess_turn's done-task handling). This IS reachable: a
+            # live task cancel-forwarded by _cancel_inprocess_turn can COMPLETE
+            # during the intervening _forward_harness_interrupt await, arriving
+            # here done — and it carries an _interrupted_sessions token that must
+            # be cleared or it taints the next turn. Sweep it (tokens included),
+            # honoring expected_task.
+            if expected_task is None or turn_task is expected_task:
+                _sweep_dead_turn_slot(conv_id, turn_task)
+            return False
+        if expected_task is not None and turn_task is not expected_task:
+            return False
+        turn_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await turn_task
+        if _active_turns.get(conv_id) is turn_task:
+            _on_proxy_stream_end(conv_id)
+            return True
+        if conv_id in _interrupted_sessions:
+            _interrupted_sessions.discard(conv_id)
+            _append_cancellation_items(conv_id)
+            # A turn torn down by desync recovery publishes a desync `failed`, so
+            # its sub-agent must be reported FAILED, not a contradictory
+            # `cancelled`, for the parent wake/result.
+            if conv_id in _desynced_sessions:
+                _mark_subagent_terminal_and_wake(
+                    conv_id,
+                    status="failed",
+                    output="Error: sub-agent turn failed: runner turn-context desync.",
+                )
+            else:
+                _mark_subagent_terminal_and_wake(
+                    conv_id,
+                    status="cancelled",
+                    output="[System: sub-agent interrupted]",
+                )
+        return True
+
+    async def _forward_harness_interrupt(conv_id: str) -> None:
+        """Best-effort POST ``{"type":"interrupt"}`` to a conversation's harness.
+
+        Releases the harness's parked policy/tool future so its ``run_turn``
+        unwinds. A dead or wedged harness logs and is swallowed — the
+        runner-side floor does not depend on this succeeding.
+
+        :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        """
+        if process_manager is None:
+            return
+        try:
+            harness_client = await process_manager.get_client(conv_id, "any")
+            await harness_client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "interrupt"},
+                # Bounded under the Omnigent server's 5s stop deadline.
+                timeout=3.0,
+            )
+        except NoLiveHarnessError:
+            _logger.debug(
+                "Interrupt forward skipped for %s: no live harness",
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+        except Exception:
+            _logger.warning(
+                "Interrupt forward to harness failed for %s",
+                conv_id,
+                exc_info=True,
+                extra={"session_id": conv_id},
+            )
+
+    async def _cancel_inprocess_turn(conv_id: str) -> None:
+        # Distinguish "no live turn" (absent) from a stream-mode turn (present as
+        # the None sentinel — driven by the AP request's consumption of
+        # proxy_stream, so the runner owns no cancellable Task). Both a live Task
+        # and the sentinel have a live harness turn parked on a future, so the
+        # interrupt must be forwarded for either.
+        if conv_id not in _active_turns:
+            return
+        target = _active_turns.get(conv_id)
+        if isinstance(target, asyncio.Task) and target.done():
+            # A done Task is a corpse, not a live turn. Leaving it wedges every
+            # ``conv in _active_turns`` liveness check (the buffer gate would strand
+            # later messages) — sweep it, tokens included.
+            _sweep_dead_turn_slot(conv_id, target)
+            return
+        _interrupted_sessions.add(conv_id)
+        # An interrupted turn cannot still be waiting on a human.
+        pending_approvals.cancel_session(conv_id)
+        await _forward_harness_interrupt(conv_id)
+        # Floor: force-cancel the runner Task when we own one. In stream mode
+        # there is no Task here — ``_resync_turn_state`` owns the sentinel pop,
+        # and direct interrupt/stop callers rely on the forwarded interrupt
+        # ending proxy_stream.
+        if isinstance(target, asyncio.Task):
+            await _cancel_active_turn(conv_id, expected_task=target)
+
+    async def _resync_turn_state(
+        conv_id: str, reason: str, *, owner_response_id: str | None = None
+    ) -> None:
+        """Single ordered recovery entry for a harness↔runner desync.
+
+        Marks the conversation desynced, clears the stale live-response marker,
+        tears the wedged turn down, and either drains a buffered continuation or
+        publishes one terminal desync ``failed``. Cancelling the turn unwinds
+        ``run_turn``, releasing the harness's parked policy future in
+        milliseconds instead of at ``_POLICY_EVAL_TIMEOUT_S``.
+
+        Idempotent: ``_cancel_inprocess_turn`` no-ops with no turn in flight and
+        ``_interrupted_sessions`` is the existing idempotency token, so a
+        duplicate signal for the same wedged turn collapses to one recovery.
+
+        Generation-ownership gate: a desync signal names the turn that produced
+        it (its ``owner_response_id``). A delayed or duplicate signal from an
+        OLD response must not cancel whichever newer turn is now active, so when
+        ``owner_response_id`` is supplied and no longer matches the live
+        response, this is a stale signal — no-op. Signals with no owning response
+        (e.g. a conversation-level path) pass ``None`` and always recover.
+
+        :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :param reason: Short machine reason for the desync, logged for ops.
+        :param owner_response_id: The response id the signal belongs to; when it
+            no longer matches ``_live_response_id[conv_id]`` a newer turn has
+            taken over and the signal is ignored.
+        """
+        if owner_response_id is not None and _live_response_id.get(conv_id) != owner_response_id:
+            _logger.debug(
+                "resync for %s ignored: response %s superseded by %s",
+                conv_id,
+                owner_response_id,
+                _live_response_id.get(conv_id),
+                extra={"session_id": conv_id},
+            )
+            return
+        _logger.warning(
+            "resyncing turn state for %s: %s",
+            conv_id,
+            reason,
+            extra={"session_id": conv_id},
+        )
+        _desynced_sessions.add(conv_id)
+        # Capture entry epoch; an advance during teardown means a replacement ran.
+        _entry_epoch = _turn_bind_epoch.get(conv_id, 0)
+        # Release markers before any await so concurrent callers see no live turn.
+        _release_live_turn_markers(conv_id)
+        # Pre-claim terminal token for this epoch; authoritative decision re-made after teardown.
+        if not _session_message_buffers.get(conv_id):
+            _desync_terminalized[conv_id] = _entry_epoch
+        # Stream-sentinel turns have no Task — pop synchronously so the gate doesn't stay stuck.
+        stream_sentinel = conv_id in _active_turns and not isinstance(
+            _active_turns.get(conv_id), asyncio.Task
+        )
+        if stream_sentinel:
+            _active_turns.pop(conv_id, None)
+            await _forward_harness_interrupt(conv_id)
+        else:
+            await _cancel_inprocess_turn(conv_id)
+        # Epoch advanced → a replacement ran (covers live-slot and empty-slot after teardown).
+        _continuation_ran = _turn_bind_epoch.get(conv_id, 0) != _entry_epoch
+        _has_buffer = bool(_session_message_buffers.get(conv_id))
+        if not _continuation_ran and not _has_buffer:
+            _publish_turn_status(
+                conv_id,
+                "failed",
+                error={
+                    "code": _RUNNER_TURN_CONTEXT_DESYNC_CODE,
+                    "message": (
+                        "The agent turn was interrupted by a harness desync and "
+                        "could not be recovered. Please send your message again."
+                    ),
+                },
+            )
+        else:
+            # A continuation owns the terminal status — release our claim (compare-and-pop
+            # so a nested recovery's higher-epoch claim isn't accidentally stripped).
+            if _desync_terminalized.get(conv_id) == _entry_epoch:
+                _desync_terminalized.pop(conv_id, None)
+            # Kick a continuation if none ran; a cancelled mid-drain turn doesn't schedule one.
+            if _has_buffer and not _continuation_ran:
+                try:
+                    loop = asyncio.get_running_loop()
+                    _cont = loop.create_task(_check_and_start_next_turn(conv_id))
+                    _cont.add_done_callback(_background_tasks.discard)
+                    _background_tasks.add(_cont)
+                except RuntimeError:
+                    pass
+
+    async def _resync_turn_state_on_delivery_failure(
+        conv_id: str, response_id: str | None
+    ) -> None:
+        """``on_delivery_failure`` adapter binding the desync reason + owner.
+
+        Carries the response id of the turn whose verdict delivery failed so a
+        delayed or duplicate failure from an old response cannot cancel a newer
+        active turn (the ownership gate in :func:`_resync_turn_state`).
+
+        :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :param response_id: The response id of the turn whose verdict delivery
+            failed, or ``None`` if the eval fired before ``response.created``.
+        """
+        await _resync_turn_state(
+            conv_id, "verdict_delivery_channel_dead", owner_response_id=response_id
+        )
+
+    async def _resync_turn_state_on_harness_respawn(
+        conv_id: str, reason: str, replaced_response_id: str
+    ) -> None:
+        """``HarnessProcessManager`` respawn-hook adapter for ``_resync_turn_state``.
+
+        A respawn while the replaced response is still bound is the deterministic respawn-desync:
+        the inner generation dies with the subprocess and the slot is never cleaned.
+        Recovering here collapses the window instead of waiting for the orphan backstop.
+
+        Two gates keep it from cancelling a HEALTHY turn:
+
+        1. ``conv_id in _active_turns`` — a respawn with no bound turn is a no-op.
+        2. ``_live_response_id[conv_id] == replaced_response_id`` — the process
+           manager only fires when the replaced process was mid-response, but by
+           the time this runs the wedged turn may already have ended and a NEW
+           turn bound under the same conversation (whose ``get_client`` triggered
+           the respawn). Cancelling on the bare conversation would then clobber
+           that new turn. Identity-match the replaced response so only the turn
+           that actually lost its subprocess is torn down; a mismatch means the
+           new turn owns the slot and must be left alone.
+
+        :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :param reason: Machine reason from the process manager, e.g.
+            ``"harness_respawn_model_switch"``.
+        :param replaced_response_id: The in-flight response id of the process
+            that was torn down, for identity-matching the bound turn.
+        """
+        if conv_id not in _active_turns:
+            return
+        # The identity match against the replaced response is enforced centrally
+        # by ``_resync_turn_state``'s ownership gate — a fresh turn that took the
+        # slot has a different live response id and is left alone.
+        await _resync_turn_state(conv_id, reason, owner_response_id=replaced_response_id)
+
+    # Test seams: the real signals originate in a harness verdict POST failure
+    # and inside the process manager's get_client, neither scriptable in-process.
+    app.state.resync_turn_state = _resync_turn_state
+    app.state.resync_turn_state_on_harness_respawn = _resync_turn_state_on_harness_respawn
+    app.state.on_proxy_stream_end = _on_proxy_stream_end
+    # Test seam: bind a turn slot with a fresh (non-repeating) bind epoch, so a
+    # test can simulate a same-id recreate binding a new lifetime's turn.
+    app.state.begin_turn_slot = _begin_turn_slot
+    app.state.ensure_child_workspace_binding = _ensure_child_workspace_binding
+    app.state.pending_turn_bodies = _pending_turn_bodies
+    app.state.provider_limit_attempts = _provider_limit_attempts
+    app.state.limit_waits_in_flight = _limit_waits_in_flight
+    app.state.persisted_limit_waits = _persisted_limit_waits
+    # hasattr guard: alternate/stub process managers need not implement the hook
+    # — they simply fall back to the orphan-callback backstop.
+    if process_manager is not None and hasattr(process_manager, "set_respawn_hook"):
+        process_manager.set_respawn_hook(_resync_turn_state_on_harness_respawn)
+
+    async def _check_and_start_next_turn(
+        session_id: str,
+    ) -> None:
+
+        _seq = _ingest_next_seq.get(session_id, 0)
+        _ingest_next_seq[session_id] = _seq + 1
+        _cond = _ingest_cond.get(session_id)
+        if _cond is None:
+            _cond = asyncio.Condition()
+            _ingest_cond[session_id] = _cond
+        async with _cond:
+            while _ingest_now_serving.get(session_id, 0) != _seq:
+                await _cond.wait()
+        try:
+            if session_id in _active_turns:
+                return
+
+            buf = _session_message_buffers.get(session_id)
+            if not buf:
+                _rewake_parent_if_inbox_stranded(session_id)
+                return
+
+            if _is_native_harness(session_id):
+                next_body = buf.pop(0)
+                if not buf:
+                    _session_message_buffers.pop(session_id, None)
+                _session_histories.setdefault(session_id, []).append(
+                    {
+                        "type": "message",
+                        "role": next_body.get("role", "user"),
+                        "content": next_body.get("content", []),
+                    }
+                )
+            else:
+                all_bodies = list(buf)
+                buf.clear()
+                _session_message_buffers.pop(session_id, None)
+
+                for body in all_bodies:
+                    _session_histories.setdefault(session_id, []).append(
+                        {
+                            "type": "message",
+                            "role": body.get("role", "user"),
+                            "content": body.get("content", []),
+                        }
+                    )
+                next_body = all_bodies[-1]
+
+            _begin_turn_slot(session_id)
+            _publish_turn_status(session_id, "running")
+            _turn_task = asyncio.create_task(
+                _run_turn_bg(next_body, session_id),
+                name=f"turn-cont-{session_id}",
+            )
+            _active_turns[session_id] = _turn_task
+            _turn_task.add_done_callback(
+                _background_tasks.discard,
+            )
+            _background_tasks.add(_turn_task)
+        finally:
+            async with _cond:
+                _ingest_now_serving[session_id] = _seq + 1
+                _cond.notify_all()
+
+    async def _post_subagent_wake_notice(
+        parent_id: str,
+        notice: str,
+        child_id: str,
+        created_by: str | None,
+        *,
+        is_rewake: bool = False,
+    ) -> None:
+        delivered = await _deliver_subagent_wake_post(
+            server_client, parent_id, notice, created_by=created_by
+        )
+        if delivered:
+            _stranded_wake_parents.discard(parent_id)
+            if is_rewake:
+                _last_rewake_notice[parent_id] = notice
+        else:
+            _subagent_wake_pending.discard(parent_id)
+            _stranded_wake_parents.add(parent_id)
+            _logger.warning(
+                "Sub-agent wake POST failed for parent=%s child=%s after %d attempt(s); "
+                "result remains in the parent inbox; the wake will be re-attempted "
+                "after the next tunnel reconnect or parent turn",
+                parent_id,
+                child_id,
+                _WAKE_POST_MAX_ATTEMPTS,
+                extra={"session_id": runner_primary_session_id()},
+            )
+
+    def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
+        if entry.parent_session_id == entry.child_session_id:
+            return
+        inbox = _session_inboxes.get(entry.parent_session_id)
+        if inbox is None:
+            return
+        if entry.parent_session_id in _subagent_wake_pending:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        notice = _format_subagent_wake_notice(
+            agent=entry.agent,
+            title=entry.title,
+            status=entry.status,
+            pending=inbox.qsize(),
+        )
+        if is_rewake and notice == _last_rewake_notice.get(entry.parent_session_id):
+            return
+        _subagent_wake_pending.add(entry.parent_session_id)
+        _wake_task = loop.create_task(
+            _post_subagent_wake_notice(
+                entry.parent_session_id,
+                notice,
+                entry.child_session_id,
+                entry.created_by,
+                is_rewake=is_rewake,
+            )
+        )
+        _wake_task.add_done_callback(_background_tasks.discard)
+        _background_tasks.add(_wake_task)
+
+    def _rewake_parent_if_inbox_stranded(parent_session_id: str) -> None:
+        inbox = _session_inboxes.get(parent_session_id)
+        drained = inbox is None or inbox.empty()
+        if drained:
+            # A drained inbox ends the stranding episode, so the recorded
+            # re-wake no longer describes outstanding work; forget it or a
+            # later episode's matching notice is wrongly deduped.
+            _last_rewake_notice.pop(parent_session_id, None)
+            _stranded_wake_parents.discard(parent_session_id)
+        # A parent whose wake POST exhausted its retries has no pending flag,
+        # but its inbox still holds an undelivered result — rescue it too.
+        stranded_retry = parent_session_id in _stranded_wake_parents
+        if parent_session_id not in _subagent_wake_pending and not stranded_retry:
+            return
+        _subagent_wake_pending.discard(parent_session_id)
+        _stranded_wake_parents.discard(parent_session_id)
+        if drained:
+            return
+        entries = list_subagent_work(parent_session_id)
+        if not entries:
+            return
+        # Ties on ``completed_at`` (Windows clock granularity) resolve to the
+        # later-registered child, so the notice names the newest completion.
+        latest = max(
+            enumerate(entries),
+            key=lambda item: (
+                item[1].completed_at if item[1].completed_at is not None else 0.0,
+                item[0],
+            ),
+        )[1]
+        _schedule_subagent_wake(latest, is_rewake=True)
+
+    async def _retry_stranded_wakes_soon() -> None:
+        # Paced rounds: a failed re-attempt lands the parent back in
+        # _stranded_wake_parents (see _post_subagent_wake_notice), so a later
+        # round picks it up once the handshake has had more time. In-flight
+        # attempts are deduped by _subagent_wake_pending. Recovery is bounded:
+        # a parent still failing after the last round stays stranded until the
+        # NEXT tunnel reconnect or an explicit parent turn re-attempts it.
+        for delay_s in _STRANDED_WAKE_RETRY_DELAYS_S:
+            await _wake_retry_sleep(delay_s)
+            if not _stranded_wake_parents:
+                return
+            for parent_id in list(_stranded_wake_parents):
+                _stranded_wake_parents.discard(parent_id)
+                inbox = _session_inboxes.get(parent_id)
+                if inbox is None or inbox.empty():
+                    continue
+                entries = list_subagent_work(parent_id)
+                if not entries:
+                    continue
+                latest = max(
+                    enumerate(entries),
+                    key=lambda item: (
+                        item[1].completed_at if item[1].completed_at is not None else 0.0,
+                        item[0],
+                    ),
+                )[1]
+                _logger.info(
+                    "Re-attempting stranded sub-agent wake for parent=%s after reconnect",
+                    parent_id,
+                    extra={"session_id": runner_primary_session_id()},
+                )
+                # Deliberately not is_rewake=True: skip the _last_rewake_notice
+                # dedup so the notice always re-sends after a reconnect; the
+                # drained-inbox check above prevents true duplicates.
+                _schedule_subagent_wake(latest)
+
+    def _retry_stranded_wakes() -> None:
+        # A wake POST that exhausted its bounded retries left the child result
+        # nothing scheduled to re-deliver it — the wake is the sole delivery
+        # signal for an idle parent. The tunnel just reconnected: re-attempt
+        # whose inbox still holds results.
+        if not _stranded_wake_parents:
+            return
+        if _stranded_wake_retry_task and not _stranded_wake_retry_task[0].done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        _retry_task = loop.create_task(_retry_stranded_wakes_soon())
+        _stranded_wake_retry_task[:] = [_retry_task]
+
+        def _clear_retry_refs(task: asyncio.Task[None]) -> None:
+            _background_tasks.discard(task)
+            if _stranded_wake_retry_task and _stranded_wake_retry_task[0] is task:
+                _stranded_wake_retry_task.clear()
+            # Surface an unexpected failure instead of a GC-time warning;
+            # recovery degrades to the next reconnect or explicit parent turn.
+            if not task.cancelled() and task.exception() is not None:
+                _logger.warning(
+                    "Stranded sub-agent wake retry loop failed: %r",
+                    task.exception(),
+                    extra={"session_id": runner_primary_session_id()},
+                )
+
+        _retry_task.add_done_callback(_clear_retry_refs)
+        _background_tasks.add(_retry_task)
+
+    def _mark_subagent_terminal_and_wake(
+        child_session_id: str, *, status: str, output: str | None
+    ) -> _SubagentDeliveryAck:
+        ack = mark_subagent_work_terminal(child_session_id, status=status, output=output)
+        from omnigent.runner.admission_client import schedule_child_admission_release as release
+
+        release(child_session_id, status, server_client, _background_tasks, _logger)
+        if (
+            ack.entry is not None
+            and ack.entry.status == "cancelled"
+            and (ack.entry.cancelled_task_snapshots or ack.entry.cancellation_snapshot_pending)
+        ):
+
+            def record_closed(task_id: str, state: str) -> None:
+                _record_native_lifecycle_result(
+                    child_session_id, "task_close", {"task_id": task_id}, {"state": state}
+                )
+
+            ack.entry.on_task_closed = record_closed
+            cleanup = asyncio.create_task(_bounded_cancelled_cleanup(ack.entry, server_client))
+            _background_tasks.add(cleanup)
+            cleanup.add_done_callback(_background_tasks.discard)
+        if ack.entry is not None and ack.delivered_now:
+            _schedule_subagent_wake(ack.entry)
+        return ack
+
+    _native_interrupt_runner = NativeInterruptRunner(
+        server_client=server_client,
+        resource_registry=resource_registry,
+        publish_event=_publish_event,
+        mark_subagent_terminal_and_wake=_mark_subagent_terminal_and_wake,
+        session_sub_agent_names=_session_sub_agent_names,
+        codex_bridge_state_for_session=_codex_native_bridge_state_for_session,
+        client_safe_error_detail=_client_safe_error_detail,
+        logger=_logger,
+    )
+
+    def _discard_comment_relay(session_id: str, relay: ClaudeNativeToolRelay) -> None:
+        """Unbind and close *relay*, unless another path already replaced it.
+
+        Removal is by relay instance rather than by session id: a
+        replacement installed while the caller was working owns the entry
+        and has already closed *relay*, so popping the key would tear down
+        the newer relay instead of the intended one.
+
+        :param session_id: Session/conversation id the relay was bound to.
+        :param relay: The relay instance the caller installed.
+        :returns: None.
+        """
+        binding = _session_comment_relays.get(session_id)
+        if binding is None or binding.relay is not relay:
+            return
+        del _session_comment_relays[session_id]
+        relay.close()
+
+    async def _ensure_comment_relay_started(
+        session_id: str,
+        *,
+        bridge_id: str | None = None,
+        explicit_bridge_dir: Path | None = None,
+        await_notify: bool = False,
+        session_labels: Mapping[str, str] | None = None,
+    ) -> None:
+        import json as _json
+
+        from omnigent.claude_native_bridge import (
+            BRIDGE_ID_LABEL_KEY,
+            bridge_dir_for_bridge_id,
+            post_tools_changed,
+            start_tool_relay,
+        )
+
+        try:
+            spec_entry = await _resolve_session_spec_entry(session_id)
+        except OmnigentError:
+            # Resolution failed; this is not the same as a session that
+            # resolves to no spec. A relay already serving the session was
+            # built from a real spec, so replacing it with the fallback
+            # surface would withdraw spec-gated tools the agent does grant.
+            # Keep it: once resolution recovers, the resolved spec differs
+            # from the stored one and the relay rebuilds then.
+            if session_id in _session_comment_relays:
+                return
+            return
+        if spec_entry is None:
+            # A new native relay exposes mutation-capable tools. Without an
+            # authoritative spec there is no lifecycle surface to guard them.
+            return
+
+        # The bridge dir, when the caller pinned it down or handed over the
+        # labels it comes from. Deriving it any other way costs a server
+        # round trip, which a session whose agent has not changed must not
+        # pay on every turn.
+        known_bridge_dir: Path | None = None
+        if explicit_bridge_dir is not None:
+            known_bridge_dir = explicit_bridge_dir
+        elif bridge_id is not None:
+            known_bridge_dir = bridge_dir_for_bridge_id(bridge_id or session_id)
+        elif session_labels is not None:
+            known_bridge_dir = bridge_dir_for_bridge_id(
+                session_labels.get(BRIDGE_ID_LABEL_KEY) or session_id
+            )
+
+        # Same agent and no bridge hint to check against: skip the lookup that
+        # would cost a server round trip. This rests on a bridge id only ever
+        # being reassigned alongside the agent (a native-harness-family
+        # switch), which the spec comparison already caught. The callers that
+        # can reassign it independently — the terminal-launch and per-harness
+        # startup paths — all pass a bridge hint and take the branch below.
+        current = _session_comment_relays.get(session_id)
+        if current is not None and current.spec_entry is spec_entry and known_bridge_dir is None:
+            return
+
+        bridge_dir = known_bridge_dir
+        if bridge_dir is None:
+            bridge_dir = bridge_dir_for_bridge_id(
+                await _claude_native_bridge_id_with_optional_labels(
+                    server_client=server_client,
+                    session_id=session_id,
+                    session_labels=session_labels,
+                )
+                or session_id
+            )
+
+        # Re-read after the awaits above: a concurrent caller may have
+        # installed a relay that already matches the current agent.
+        current = _session_comment_relays.get(session_id)
+        if (
+            current is not None
+            and current.spec_entry is spec_entry
+            and current.bridge_dir == bridge_dir
+        ):
+            return
+
+        from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
+
+        relay_schemas: list[_JsonObject] = build_native_relay_tool_schemas(
+            _unwrap_spec_entry(spec_entry)
+        )
+        _activate_native_lifecycle(session_id, relay_schemas)
+
+        _captured_session_id = session_id
+
+        async def _relay_tool_executor(
+            name: str,
+            arguments: _JsonObject,
+        ) -> _JsonObject:
+            blocked = _native_lifecycle_preflight(
+                _captured_session_id,
+                name,
+                arguments,
+            )
+            if blocked is not None:
+                return cast(_JsonObject, blocked)
+            result_str = await ProxyMcpManager(
+                _captured_session_id, server_client, publish_event=_publish_event
+            ).call_tool(None, name, arguments)
+            result: _JsonObject
+            try:
+                result = cast(_JsonObject, _json.loads(result_str))
+            except _json.JSONDecodeError:
+                result = {"result": result_str}
+            _record_native_lifecycle_result(
+                _captured_session_id,
+                name,
+                arguments,
+                result,
+            )
+            return result
+
+        try:
+            relay: ClaudeNativeToolRelay = start_tool_relay(
+                bridge_dir=bridge_dir,
+                tools=relay_schemas,
+                tool_executor=_relay_tool_executor,
+                loop=asyncio.get_running_loop(),
+                policy_client=server_client,
+                session_id=session_id,
+            )
+        except (OSError, RuntimeError):
+            _logger.warning(
+                "Failed to start comment relay for session=%s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return
+        superseded = _session_comment_relays.get(session_id)
+        _session_comment_relays[session_id] = _CommentRelayBinding(
+            relay=relay,
+            spec_entry=spec_entry,
+            bridge_dir=bridge_dir,
+        )
+        # Close last: the new advertisement is already written, and
+        # ClaudeNativeToolRelay.close only unlinks a tool_relay.json that
+        # still points at the relay being closed, so a shared bridge dir
+        # keeps the new file.
+        if superseded is not None:
+            superseded.relay.close()
+
+        async def _notify_tools_changed() -> None:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, post_tools_changed, bridge_dir
+                )
+            except RuntimeError:
+                _logger.debug(
+                    "tools-changed notification skipped for session=%s (bridge server not ready)",
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+
+        if await_notify:
+            await _notify_tools_changed()
+        else:
+            _notify_task = asyncio.create_task(_notify_tools_changed())
+            _background_tasks.add(_notify_task)
+            _notify_task.add_done_callback(_background_tasks.discard)
+
+    async def _run_turn_bg(
+        msg_body: _JsonObject,
+        conv: str,
+    ) -> None:
+        _subagent_wake_pending.discard(conv)
+        # A new turn never inherits a stale interrupt: a cancel aimed at the
+        # previous turn that landed after it ended must not mark this one
+        # interrupted before it has done anything.
+        _interrupted_sessions.discard(conv)
+        _ensure_subagent_watchdog()
+        # Remember this turn's input so a provider-limit wait can re-drive the
+        # exact same turn after the limit resets.
+        _pending_turn_bodies[conv] = msg_body
+        # Capture our own task so the finally floor can identity-compare before
+        # clearing the slot (see below).
+        _own_task = asyncio.current_task()
+        # A fresh turn is binding: whatever desync the previous turn ended on is
+        # resolved now. Also clear a stale publish-once token (e.g. left set by a
+        # wedged stream that never reached its own _on_proxy_stream_end) so it
+        # can't suppress this turn's legitimate terminal publish.
+        _desynced_sessions.discard(conv)
+        _desync_terminalized.pop(conv, None)
+        try:
+            await _run_turn_bg_setup_and_stream(msg_body, conv)
+        except _ContextWindowOverflow:
+            # Re-raise so the streaming-phase handler (which publishes the
+            # error event) is never shadowed by the generic except below.
+            raise
+        except asyncio.CancelledError as exc:
+            _logger.error(
+                "turn cancelled for %s: %s",
+                conv,
+                exc,
+                exc_info=True,
+                extra={"session_id": conv},
+            )
+            _on_proxy_stream_end(conv, error={"message": f"turn setup failed: {exc}"})
+            raise
+        except Exception as exc:
+            _logger.error(
+                "turn setup failed for %s: %s",
+                conv,
+                exc,
+                exc_info=True,
+                extra={"session_id": conv},
+            )
+            _on_proxy_stream_end(conv, error={"message": f"turn setup failed: {exc}"})
+        finally:
+            # Permanent-wedge floor: guarantee _active_turns is never left stale,
+            # however the body exits — including a BaseException that escapes
+            # ``except Exception``. A setup-phase abnormal exit otherwise leaves
+            # the slot set and every later message buffers forever.
+            #
+            # Identity compare-and-clear: only finalize when the slot STILL holds
+            # THIS turn's own task. A turn that ended cleanly already popped its
+            # slot via _on_proxy_stream_end, which schedules a continuation that
+            # can bind a NEW turn's task under the same conv — a bare
+            # ``conv in _active_turns`` check would then let this stale finally
+            # clobber the newer turn (the same class of bug the ExecutorAdapter
+            # identity CAS fixes). When the slot is a None sentinel or a
+            # different task, this turn is already accounted for — skip.
+            if _active_turns.get(conv) is _own_task and _own_task is not None:
+                _on_proxy_stream_end(conv)
+
+    def _turn_reasoning(conv: str, msg_body: _JsonObject) -> _JsonObject | None:
+        """Reasoning block to forward on a turn, or ``None`` when unset.
+
+        An explicit per-event value wins; otherwise the session's remembered
+        effort (session-init snapshot or a later ``effort_change``) applies, so
+        an in-process harness sees the same effort a native TUI got on its argv.
+
+        :param conv: Session/conversation id.
+        :param msg_body: The dispatched message body.
+        :returns: ``{"effort": "<level>"}`` or ``None``.
+        """
+        raw = msg_body.get("reasoning")
+        if isinstance(raw, dict):
+            effort = raw.get("effort")
+            if isinstance(effort, str) and effort:
+                return {"effort": effort}
+        remembered = _session_reasoning_effort.get(conv)
+        return {"effort": remembered} if remembered else None
+
+    async def _run_turn_bg_setup_and_stream(
+        msg_body: _JsonObject,
+        conv: str,
+    ) -> None:
+        _dispatched_agent_id = cast(str | None, msg_body.get("agent_id"))
+        _prior_agent_id = _session_agent_ids.get(conv)
+        if (
+            _dispatched_agent_id
+            and _prior_agent_id is not None
+            and _prior_agent_id != _dispatched_agent_id
+        ):
+            _logger.info(
+                "agent switch detected for %s: %s -> %s; resetting session caches",
+                conv,
+                _prior_agent_id,
+                _dispatched_agent_id,
+                extra={"session_id": conv},
+            )
+            await _invalidate_session_agent_state(conv, _dispatched_agent_id)
+        if _dispatched_agent_id:
+            _session_agent_ids[conv] = _dispatched_agent_id
+
+        cached_spec_entry = _session_spec_cache.get(conv)
+        cached_spec = _unwrap_resolved_spec(cached_spec_entry)
+        cached_spec_workdir = _resolved_spec_workdir(cached_spec_entry)
+        if cached_spec is None and spec_resolver is not None:
+            _aid = _dispatched_agent_id
+            if _aid:
+                try:
+                    resolved = await spec_resolver(_aid, conv)
+                    if isinstance(resolved, ResolvedSpec):
+                        cached_spec = _unwrap_resolved_spec(resolved)
+                        cached_spec_workdir = _resolved_spec_workdir(resolved)
+                        _session_spec_cache[conv] = resolved
+                    elif resolved is not None:
+                        cached_spec = resolved
+                        _session_spec_cache[conv] = resolved
+                except (httpx.HTTPError, RuntimeError):
+                    _logger.warning(
+                        "Spec resolution failed for %s",
+                        conv,
+                        exc_info=True,
+                        extra={"session_id": conv},
+                    )
+            else:
+                try:
+                    cached_spec = await _resolve_session_agent_spec(conv)
+                    cached_spec_workdir = _resolved_spec_workdir(_session_spec_cache.get(conv))
+                except (OmnigentError, httpx.HTTPError, RuntimeError):
+                    _logger.warning(
+                        "On-demand agent resolution failed for %s",
+                        conv,
+                        exc_info=True,
+                        extra={"session_id": conv},
+                    )
+
+        if cached_spec is None:
+            raise RuntimeError("Failed to resolve the agent spec for this turn.")
+
+        # The resolver branches above write straight into the cache, so the
+        # entry read at the top of this block can already be stale.
+        cached_spec_entry = _session_spec_cache.get(conv, cached_spec_entry)
+
+        _sa_name = await _recover_sub_agent_name(conv)
+        if _sa_name and cached_spec is not None:
+            confirmed_child = _session_sub_agent_resolved.get(conv) is True
+            sub_entry = _native_runtime._resolve_sub_agent_spec_entry(
+                cached_spec_entry, _sa_name, allow_cached_self=confirmed_child
+            )
+            if sub_entry is None and not confirmed_child:
+                _warn_unresolved_sub_agent(conv, _sa_name)
+            elif sub_entry is not None:
+                cached_spec_entry = sub_entry
+                cached_spec = _unwrap_resolved_spec(sub_entry)
+                cached_spec_workdir = _resolved_spec_workdir(sub_entry)
+                _session_spec_cache[conv] = sub_entry
+
+        cached_spec = _spec_with_workdir_paths(cached_spec, cached_spec_workdir)
+        if cached_spec is not None:
+            cached_spec_entry = _rewrap_like(cached_spec_entry, cached_spec, cached_spec_workdir)
+            _session_spec_cache[conv] = cached_spec_entry
+
+        harness_name: str | None = None
+        spawn_env: dict[str, str] | None = None
+        instructions: str | None = None
+        _note_session_harness_override(conv, cast(str | None, msg_body.get("harness_override")))
+        if cached_spec is not None:
+            h = (
+                cast(str | None, msg_body.get("harness_override"))
+                or cached_spec.executor.config.get("harness")
+                or cached_spec.executor.type
+            )
+            harness_name = canonicalize_harness(h) or h
+
+        if conv not in _session_histories:
+            _session_histories[conv] = (
+                [] if is_native_harness(harness_name) else await _load_history_as_input(conv)
+            )
+        _raw_per_request_instructions = cast(str | None, msg_body.get("instructions"))
+        # Planner/executor split: when the agent opts in with a top-level
+        # `planner:` block, make one planning call to the planner's model and
+        # fold the returned plan into this turn's per-request instructions so
+        # the executing harness runs with a plan authored by a different model.
+        # Fully gated on the opt-in field and best-effort: plan_for_turn never
+        # raises for an operational failure (missing secret, timeout, network,
+        # empty response) and this guard swallows anything else, so a planner
+        # problem leaves the turn exactly as if no planner were configured.
+        if cached_spec is not None and cached_spec.planner is not None:
+            try:
+                from omnigent.runtime.planner import (
+                    compose_plan_instruction,
+                    extract_user_text,
+                    plan_for_turn,
+                )
+
+                _plan_user_text = extract_user_text(msg_body.get("content", []))
+                _planner_kwargs = {}
+                if cached_spec.planner.timeout_s is not None:
+                    _planner_kwargs["timeout_s"] = cached_spec.planner.timeout_s
+                _plan = await plan_for_turn(
+                    cached_spec.planner,
+                    _plan_user_text,
+                    raw_author_instructions(cached_spec),
+                    **_planner_kwargs,
+                )
+                if _plan:
+                    _raw_per_request_instructions = compose_plan_instruction(
+                        _raw_per_request_instructions, _plan
+                    )
+                    _logger.info(
+                        "planner injected a %d-char plan for %s (model=%s)",
+                        len(_plan),
+                        conv,
+                        cached_spec.planner.model,
+                        extra={"session_id": conv},
+                    )
+            except Exception:
+                _logger.warning(
+                    "planner hook errored for %s; proceeding without a plan",
+                    conv,
+                    exc_info=True,
+                    extra={"session_id": conv},
+                )
+        if cached_spec is not None:
+            _session_cwd = await _session_runtime_cwd(conv)
+            spawn_env = _build_spawn_env_from_spec(
+                cached_spec,
+                cast(str, harness_name),
+                workdir=cached_spec_workdir,
+                cwd=_session_cwd,
+                model_override=cast(str | None, msg_body.get("model_override")),
+                session_id=conv,
+            )
+            from omnigent.runtime.prompt import runtime_framework_instructions
+
+            # Gated harnesses use nullable to avoid the fallback literal.
+            _authored_bg = raw_author_instructions(cached_spec) is not None
+            if harness_name in _GATED_COMPOSED_INSTRUCTION_HARNESSES:
+                instructions = build_instructions_nullable(
+                    cached_spec,
+                    _raw_per_request_instructions,
+                    [],
+                    framework_instructions=runtime_framework_instructions(
+                        cached_spec, workspace=_session_cwd
+                    ),
+                )
+            else:
+                instructions = build_instructions(
+                    cached_spec,
+                    _raw_per_request_instructions,
+                    [],
+                    framework_instructions=runtime_framework_instructions(
+                        cached_spec, workspace=_session_cwd
+                    ),
+                )
+            # Warn once per (conversation, harness, delivery) if the agent has
+            # authored instructions but the harness can't deliver them.
+            if _authored_bg and harness_name:
+                _bg_caps = harness_capabilities().get(harness_name)
+                _bg_delivery = (
+                    _bg_caps.instruction_delivery
+                    if _bg_caps is not None
+                    else InstructionDelivery.UNKNOWN
+                )
+                _bg_warn_key = (harness_name, _bg_delivery)
+                if _bg_warn_key not in _instruction_delivery_warned.get(conv, ()):
+                    _instruction_delivery_warned.setdefault(conv, set()).add(_bg_warn_key)
+                    if _bg_delivery in (
+                        InstructionDelivery.NOT_DELIVERED,
+                        InstructionDelivery.UNKNOWN,
+                    ):
+                        _logger.warning(
+                            "agent instructions not delivered for session=%s "
+                            "harness=%s delivery=%s — authored instructions "
+                            "accepted but have no delivery channel on this harness.",
+                            conv,
+                            harness_name,
+                            _bg_delivery.value,
+                            extra={"session_id": conv},
+                        )
+
+        ctx = TurnDispatch(
+            agent_id=_dispatched_agent_id,
+            harness=harness_name,
+            spawn_env=spawn_env,
+            has_mcp_servers=(
+                (cached_spec is not None and bool(cached_spec.mcp_servers))
+                or msg_body.get("has_mcp_servers") is True
+            ),
+            instructions=instructions,
+        )
+
+        harness_body: _JsonObject = {
+            "type": "message",
+            "role": "user",
+            "model": msg_body.get("model", ""),
+        }
+        # The routed model rides in-band on the forwarded message. This body is
+        # built field by field (not copied), so it must be threaded explicitly:
+        # the harness forwards it onto CreateResponseRequest.model_override and
+        # the executor adapter into ExecutorConfig.model, which is how a native
+        # terminal learns to switch models for this turn.
+        _model_override = msg_body.get("model_override")
+        if isinstance(_model_override, str) and _model_override:
+            harness_body["model_override"] = _model_override
+            _logger.info(
+                "_run_turn_bg: conv=%s received model_override=%s (forwarding to harness)",
+                conv,
+                _model_override,
+                extra={"session_id": conv},
+            )
+        # Resolve the effort for this turn — an explicit per-event value, else
+        # the session's remembered one — then deliver only what this harness can
+        # accept. The persisted effort is validated at create against the union
+        # vocabulary, so a value that is legal there ("none" on an
+        # Anthropic-family harness) can still be foreign here, and the executors
+        # reject an unsupported value by failing the turn. The native launch path
+        # filters the same way (see native/orchestration.py's ``--effort``
+        # guard); an unknown harness is passed through rather than dropped, since
+        # a plugin harness may accept efforts this registry has never heard of.
+        _reasoning = _turn_reasoning(conv, msg_body)
+        if _reasoning is not None:
+            from omnigent.reasoning_effort import efforts_for_harness, format_supported
+
+            _effort = _reasoning["effort"]
+            _supported = efforts_for_harness(harness_name)
+            if _supported is None or _effort in _supported:
+                harness_body["reasoning"] = _reasoning
+            else:
+                _logger.warning(
+                    "_run_turn_bg: conv=%s dropping reasoning effort %r — harness %s accepts %s",
+                    conv,
+                    _effort,
+                    harness_name,
+                    format_supported(_supported) if _supported else "no effort override",
+                )
+        if _session_histories[conv]:
+            harness_body["content"] = _session_histories[conv]
+        else:
+            harness_body["content"] = msg_body.get(
+                "content",
+                [],
+            )
+        _content = cast(list[object], harness_body.get("content", []))
+        _content_summary = []
+        for _ci in _content:
+            if isinstance(_ci, dict):
+                _ct = _ci.get("type", "?")
+                if _ct == "message":
+                    _blocks = cast(list[object], _ci.get("content", []))
+                    _block_types = [b.get("type") for b in _blocks if isinstance(b, dict)]
+                    _content_summary.append(f"msg({_ci.get('role', '?')}, blocks={_block_types})")
+                else:
+                    _content_summary.append(str(_ct))
+        _logger.info(
+            "_run_turn_bg: conv=%s history_msgs=%d content_summary=%s",
+            conv,
+            len(_content),
+            _content_summary[:20],
+            extra={"session_id": conv},
+        )
+
+        if instructions:
+            harness_body["instructions"] = instructions
+
+        _spec_tools = await _ensure_effective_session_tools(conv, cached_spec_entry)
+        if is_native_harness(harness_name):
+            if _activate_native_lifecycle(conv, _spec_tools) is None:
+                raise RuntimeError(
+                    "Failed to activate required framework capabilities for native turn."
+                )
+        _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
+        merged_tools = _merge_request_client_tools(_spec_tools, _client_tools)
+        if merged_tools:
+            harness_body["tools"] = merged_tools
+        _spec_names = {
+            name
+            for t in _spec_tools
+            if isinstance(t, dict) and (name := _schema_tool_name(t)) is not None
+        }
+        ctx.client_side_tool_names = frozenset(
+            name
+            for t in merged_tools
+            if isinstance(t, dict)
+            and (name := _schema_tool_name(t)) is not None
+            and name not in _spec_names
+        )
+
+        await _ensure_native_terminal_for_turn(conv, harness_name)
+
+        startup_envelope = _fresh_session_init_envelope(conv)
+        startup_labels = startup_envelope.snapshot.labels if startup_envelope is not None else None
+
+        if harness_name == "claude-native":
+            await _ensure_comment_relay_started(
+                conv,
+                await_notify=False,
+                session_labels=startup_labels,
+            )
+        elif harness_name == "codex-native":
+            from omnigent.codex_native_bridge import (
+                CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+                write_mcp_bridge_config,
+            )
+            from omnigent.codex_native_bridge import (
+                bridge_dir_for_bridge_id as codex_bridge_dir_for_id,
+            )
+
+            codex_labels = await _session_labels_for_runner_spawn(
+                server_client=server_client,
+                session_id=conv,
+            )
+            codex_bid = codex_labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY)
+            codex_bdir = codex_bridge_dir_for_id(codex_bid or conv)
+            write_mcp_bridge_config(codex_bdir)
+            await _ensure_comment_relay_started(
+                conv, explicit_bridge_dir=codex_bdir, await_notify=False
+            )
+        elif harness_name == "antigravity-native":
+            from omnigent.antigravity_native_bridge import (
+                ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+                write_mcp_bridge_config,
+            )
+            from omnigent.antigravity_native_bridge import (
+                bridge_dir_for_bridge_id as antigravity_bridge_dir_for_id,
+            )
+
+            antigravity_labels = await _session_labels_for_runner_spawn(
+                server_client=server_client,
+                session_id=conv,
+            )
+            antigravity_bid = antigravity_labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY)
+            antigravity_bdir = antigravity_bridge_dir_for_id(antigravity_bid or conv)
+            write_mcp_bridge_config(antigravity_bdir)
+            await _ensure_comment_relay_started(
+                conv, explicit_bridge_dir=antigravity_bdir, await_notify=False
+            )
+        elif harness_name == "hermes":
+            from omnigent.hermes_native_bridge import (
+                bridge_dir_for_session_id as hermes_bridge_dir_for_session,
+            )
+
+            await _ensure_comment_relay_started(
+                conv,
+                explicit_bridge_dir=hermes_bridge_dir_for_session(conv),
+                await_notify=False,
+            )
+
+        try:
+            response = await _stream_message_to_harness(
+                harness_body,
+                conv,
+                dispatch=ctx,
+            )
+        finally:
+            _session_init_envelopes.pop(conv, None)
+        if isinstance(response, StreamingResponse):
+            await _drain_streaming_response(response, conv)
+        else:
+            err_detail = "harness returned error response"
+            if hasattr(response, "body"):
+                with contextlib.suppress(
+                    UnicodeDecodeError,
+                    AttributeError,
+                ):
+                    err_detail = bytes(response.body).decode(
+                        "utf-8",
+                    )[:200]
+            _logger.error(
+                "turn bg error for %s: %s",
+                conv,
+                err_detail,
+                extra={"session_id": conv},
+            )
+            _on_proxy_stream_end(
+                conv,
+                error={"message": err_detail},
+            )
+
+    async def _drain_streaming_response(
+        response: StreamingResponse,
+        session_id: str,
+    ) -> None:
+        try:
+            async for _chunk in response.body_iterator:
+                pass
+        except asyncio.CancelledError:
+            # Identity guard (same generation-ownership class as
+            # _on_proxy_stream_end and the _run_turn_bg finally floor): the drain
+            # runs INLINE in this turn's own _run_turn_bg task, so the slot should
+            # still hold that task. Only clear when it does — if a newer turn has
+            # taken the slot, this is a stale finalizer and must not pop the newer
+            # turn's state, response id, or publish a spurious idle over it.
+            # ``delete_session`` pops the slot before cancelling, so an empty
+            # slot still means "no newer turn took over" — publish for it too.
+            _slot = _active_turns.get(session_id)
+            if _slot is None or _slot is asyncio.current_task():
+                _active_turns.pop(session_id, None)
+                # Clear the live response AND the in-flight marker together (B1
+                # class fix): a bare pop would leak the process-manager marker and
+                # the idle reaper would skip the harness forever.
+                _release_live_turn_markers(session_id)
+                # Publish-once guard, epoch-scoped (same token as
+                # _on_proxy_stream_end): suppress this ``idle`` only if recovery
+                # claimed the terminal for THIS generation's epoch.
+                if _desync_terminalized.get(session_id) == _turn_bind_epoch.get(session_id, 0):
+                    _desync_terminalized.pop(session_id, None)
+                else:
+                    _publish_turn_status(session_id, "idle")
+            raise
+        except (httpx.HTTPError, RuntimeError, StopAsyncIteration) as exc:
+            _logger.error(
+                "drain failed for %s: %s",
+                session_id,
+                exc,
+                exc_info=True,
+            )
+            _on_proxy_stream_end(
+                session_id,
+                error={
+                    "message": f"background turn drain failed: {exc}",
+                },
+            )
+
+    async def _stream_message_to_harness(
+        body: _JsonObject,
+        conv_id: str,
+        dispatch: TurnDispatch | None = None,
+        *,
+        internal_framework_repair: bool = False,
+    ) -> Response:
+        body = dict(body)
+        body.pop("framework_repair", None)
+        manager = cast(HarnessProcessManager, process_manager)
+        harness_name = dispatch.harness if dispatch else cast(str | None, body.get("harness"))
+        spawn_env = (
+            dispatch.spawn_env if dispatch else cast(dict[str, str] | None, body.get("spawn_env"))
+        )
+        _note_session_harness_override(conv_id, cast(str | None, body.get("harness_override")))
+        # Shared agent-switch invalidation for both dispatch paths.
+        _ds_agent_id = dispatch.agent_id if dispatch else cast(str | None, body.get("agent_id"))
+        _ds_prior = _session_agent_ids.get(conv_id)
+        if _ds_agent_id and _ds_prior is not None and _ds_prior != _ds_agent_id:
+            await _invalidate_session_agent_state(conv_id, _ds_agent_id)
+        if _ds_agent_id:
+            _session_agent_ids[conv_id] = _ds_agent_id
+        startup_envelope = _fresh_session_init_envelope(conv_id)
+        startup_labels = startup_envelope.snapshot.labels if startup_envelope is not None else None
+        if not harness_name:
+            _agent_id = dispatch.agent_id if dispatch else cast(str | None, body.get("agent_id"))
+            _sub_agent_name = await _recover_sub_agent_name(conv_id)
+            try:
+                harness_name, spawn_env = await _resolve_harness_config(
+                    agent_id=_agent_id,
+                    spec_resolver=spec_resolver,
+                    session_id=conv_id,
+                    model_override=cast(str | None, body.get("model_override")),
+                    harness_override=cast(str | None, body.get("harness_override")),
+                    sub_agent_name=_sub_agent_name,
+                    cwd=await _session_runtime_cwd(conv_id),
+                )
+            except (httpx.HTTPError, RuntimeError) as exc:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "spec_resolver_failed",
+                        "detail": _client_safe_error_detail(exc, context="spec resolve"),
+                    },
+                )
+        if dispatch is not None and is_native_harness(harness_name):
+            # Background dispatch already compiled and filtered this body.
+            # Direct requests are caller-controlled and activate only later,
+            # from their authoritative effective surface.
+            raw_tools = body.get("tools")
+            lifecycle_schemas = (
+                cast(list[_JsonObject], raw_tools)
+                if isinstance(raw_tools, list)
+                else _session_tool_schemas.get(conv_id, [])
+            )
+            _activate_native_lifecycle(conv_id, lifecycle_schemas)
+
+        if spawn_env is None:
+            spawn_env = await _resolve_native_spawn_env(
+                harness_name,
+                conv_id,
+                server_client=server_client,
+                optional_labels=startup_labels,
+            )
+
+        agent_version = (
+            dispatch.agent_version if dispatch else cast(int | None, body.get("agent_version"))
+        )
+        if agent_version is not None and conv_id in _version_cache:
+            if agent_version > _version_cache[conv_id]:
+                await manager.release(conv_id)
+        if agent_version is not None:
+            _version_cache[conv_id] = agent_version
+
+        if harness_name == "opencode-native":
+            # Turn-path cold-boot: ensure the terminal exists before the turn.
+            # A launch failure here aborts the turn with a 503 (reraise=True),
+            # unlike the create-session arms that publish a start-error event.
+            try:
+                await _launch_native_terminal(
+                    harness_name,
+                    NativeLaunchContext(
+                        session_id=conv_id,
+                        resource_registry=resource_registry,
+                        publish_event=_publish_event,
+                        server_client=server_client,
+                        ensure_comment_relay=_ensure_comment_relay_started,
+                    ),
+                    ensure_locks=_opencode_terminal_ensure_locks,
+                    resolve_agent_spec=lambda: _resolve_session_agent_spec_or_none(conv_id),
+                    reraise=True,
+                )
+            except Exception as exc:
+                _logger.exception(
+                    "opencode-native cold-boot ensure failed for %s",
+                    conv_id,
+                    extra={"session_id": conv_id},
+                )
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "opencode_native_boot_failed",
+                        "detail": _client_safe_error_detail(exc, context="opencode-native boot"),
+                    },
+                )
+
+        try:
+            client = await manager.get_client(conv_id, harness_name, env=spawn_env)
+        except RuntimeError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "harness_spawn_failed",
+                    "detail": _client_safe_error_detail(exc, context="harness spawn"),
+                },
+            )
+
+        _turn_agent_id = dispatch.agent_id if dispatch else cast(str | None, body.get("agent_id"))
+        _has_mcp_hint = dispatch.has_mcp_servers if dispatch else body.get("has_mcp_servers")
+        _turn_spec: object | None = None
+        _turn_spec_entry: object | None = None
+        _turn_spec_resolved = False
+        _turn_spec_error: tuple[str, str] | None = None
+        _eager_spec_error: tuple[str, str] | None = None
+        if _has_mcp_hint is True and _turn_agent_id:
+            _turn_spec_entry = _session_spec_cache.get(conv_id)
+            _turn_spec = _unwrap_resolved_spec(_turn_spec_entry)
+            if _turn_spec is None and dispatch is None:
+                try:
+                    _session_entry = await _resolve_session_spec_entry(conv_id)
+                except OmnigentError as exc:
+                    _session_snapshot_for_fallback = await _session_snapshot(conv_id)
+                    if _session_snapshot_allows_request_agent_fallback(
+                        _session_snapshot_for_fallback
+                    ):
+                        _session_entry = None
+                    else:
+                        _logger.warning(
+                            "authoritative eager session spec resolution failed for %s: %s",
+                            conv_id,
+                            exc,
+                            extra={"session_id": conv_id},
+                        )
+                        _eager_spec_error = (
+                            type(exc).__name__,
+                            "Failed to resolve the agent spec for this turn.",
+                        )
+                        _session_entry = None
+                except (httpx.HTTPError, RuntimeError) as exc:
+                    _logger.warning(
+                        "eager session spec resolution failed for %s: %s",
+                        conv_id,
+                        exc,
+                        exc_info=True,
+                        extra={"session_id": conv_id},
+                    )
+                    _eager_spec_error = (
+                        type(exc).__name__,
+                        "Failed to resolve the agent spec for this turn.",
+                    )
+                    _session_entry = None
+                _turn_spec_entry = _session_entry
+                _turn_spec = _unwrap_resolved_spec(_session_entry)
+            if _turn_spec is None and _eager_spec_error is None:
+                _turn_spec_entry = _spec_cache.get(_turn_agent_id)
+                _turn_spec = _unwrap_resolved_spec(_turn_spec_entry)
+            if _turn_spec is None and _eager_spec_error is None and spec_resolver is not None:
+                try:
+                    _resolved_turn_spec = await spec_resolver(_turn_agent_id, conv_id)
+                    _turn_spec = _unwrap_resolved_spec(_resolved_turn_spec)
+                except (httpx.HTTPError, RuntimeError) as exc:
+                    _logger.warning(
+                        "eager turn spec resolution failed for %s: %s",
+                        conv_id,
+                        exc,
+                        exc_info=True,
+                        extra={"session_id": conv_id},
+                    )
+                    _eager_spec_error = (
+                        type(exc).__name__,
+                        "Failed to resolve the agent spec for this turn.",
+                    )
+                else:
+                    if _resolved_turn_spec is not None and _turn_spec is not None:
+                        _spec_cache[_turn_agent_id] = _resolved_turn_spec
+                        _turn_spec_entry = _resolved_turn_spec
+                    else:
+                        _eager_spec_error = (
+                            "OmnigentError",
+                            "Failed to resolve the agent spec for this turn.",
+                        )
+            _turn_spec_resolved = True
+
+        async def _resolve_turn_spec_lazy() -> tuple[object | None, tuple[str, str] | None]:
+            nonlocal _turn_spec, _turn_spec_entry, _turn_spec_resolved, _turn_spec_error
+            if _turn_spec_resolved:
+                return _turn_spec_entry or _turn_spec, _turn_spec_error
+            _turn_spec_resolved = True
+            session_cached = _session_spec_cache.get(conv_id)
+            if session_cached is not None:
+                _turn_spec_entry = session_cached
+                _turn_spec = _unwrap_resolved_spec(session_cached)
+                return session_cached, None
+            if dispatch is None and spec_resolver is not None:
+                try:
+                    session_entry = await _resolve_session_spec_entry(conv_id)
+                except OmnigentError as exc:
+                    snapshot = await _session_snapshot(conv_id)
+                    if not _session_snapshot_allows_request_agent_fallback(snapshot):
+                        _logger.warning(
+                            "authoritative lazy session spec resolution failed for %s: %s",
+                            conv_id,
+                            exc,
+                            extra={"session_id": conv_id},
+                        )
+                        _turn_spec_error = (
+                            type(exc).__name__,
+                            "Failed to resolve the agent spec for this turn.",
+                        )
+                        return None, _turn_spec_error
+                except (httpx.HTTPError, RuntimeError) as exc:
+                    _logger.warning(
+                        "lazy session spec resolution failed for %s: %s",
+                        conv_id,
+                        exc,
+                        exc_info=True,
+                        extra={"session_id": conv_id},
+                    )
+                    _turn_spec_error = (
+                        type(exc).__name__,
+                        "Failed to resolve the agent spec for this turn.",
+                    )
+                    return None, _turn_spec_error
+                else:
+                    if session_entry is not None:
+                        _turn_spec_entry = session_entry
+                        _turn_spec = _unwrap_resolved_spec(session_entry)
+                        return session_entry, None
+                    snapshot = await _session_snapshot(conv_id)
+                    if not _session_snapshot_allows_request_agent_fallback(snapshot):
+                        _turn_spec_error = (
+                            "OmnigentError",
+                            "Failed to resolve the agent spec for this turn.",
+                        )
+                        return None, _turn_spec_error
+            if not _turn_agent_id or spec_resolver is None:
+                _turn_spec_error = (
+                    "OmnigentError",
+                    "Failed to resolve the agent spec for this turn.",
+                )
+                return None, _turn_spec_error
+            cached = _spec_cache.get(_turn_agent_id)
+            if cached is not None:
+                _turn_spec_entry = cached
+                _turn_spec = _unwrap_resolved_spec(cached)
+                return cached, None
+            try:
+                resolved = await spec_resolver(_turn_agent_id, conv_id)
+            except (httpx.HTTPError, RuntimeError) as exc:
+                _logger.warning(
+                    "lazy turn spec resolution failed for %s: %s",
+                    conv_id,
+                    exc,
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+                _turn_spec_error = (
+                    type(exc).__name__,
+                    "Failed to resolve the agent spec for this turn.",
+                )
+                return None, _turn_spec_error
+            if resolved is not None:
+                _spec_cache[_turn_agent_id] = resolved
+                _turn_spec_entry = resolved
+                _turn_spec = _unwrap_resolved_spec(resolved)
+                if _turn_spec is not None:
+                    return resolved, None
+            _turn_spec_error = (
+                "OmnigentError",
+                "Failed to resolve the agent spec for this turn.",
+            )
+            return None, _turn_spec_error
+
+        async def proxy_stream() -> AsyncIterator[bytes]:
+            import asyncio as _asyncio
+            import json as _json
+
+            from omnigent.runner.tool_dispatch import (
+                dispatch_tool_locally,
+                execute_tool,
+                get_arguments,
+                get_call_id,
+                get_tool_name,
+                is_action_required,
+                should_dispatch_locally,
+            )
+
+            if _eager_spec_error is not None:
+                _err_type, _err_msg = _eager_spec_error
+                _fail = {
+                    "type": "response.failed",
+                    "error": {
+                        "message": _err_msg,
+                        "type": _err_type,
+                    },
+                }
+                _publish_event(conv_id, _fail)
+                _on_proxy_stream_end(
+                    conv_id,
+                    error={"message": _err_msg, "type": _err_type},
+                )
+                yield _response_failed_event({"message": _err_msg, "type": _err_type})
+                return
+
+            # Compose instructions for direct-stream turns (dispatch is None;
+            # background path pre-composes).
+            _instr_body = body
+            _effective_client_side_tool_names = set(
+                dispatch.client_side_tool_names if dispatch is not None else ()
+            )
+            if dispatch is None and not internal_framework_repair:
+                with contextlib.suppress(OmnigentError, httpx.HTTPError, RuntimeError, ValueError):
+                    _instr_entry_ds, _instr_error_ds = await _resolve_turn_spec_lazy()
+                    _instr_spec_ds = _unwrap_resolved_spec(_instr_entry_ds)
+                    if _instr_error_ds is None and _instr_spec_ds is not None:
+                        from omnigent.runtime.prompt import runtime_framework_instructions
+
+                        _per_req_instr = cast(str | None, body.get("instructions"))
+                        _authored_ds = raw_author_instructions(_instr_spec_ds) is not None
+                        _framework_ds = runtime_framework_instructions(
+                            _instr_spec_ds, workspace=await _session_runtime_cwd(conv_id)
+                        )
+                        _ic_ds = InstructionComposition(
+                            authored_present=_authored_ds,
+                            composed=build_instructions_nullable(
+                                _instr_spec_ds,
+                                _per_req_instr,
+                                [],
+                                framework_instructions=_framework_ds,
+                            ),
+                        )
+                        # Gated harnesses get nullable — skip the fallback literal.
+                        if harness_name in _GATED_COMPOSED_INSTRUCTION_HARNESSES:
+                            _instr_val = _ic_ds.composed
+                            if _instr_val is not None:
+                                _instr_body = {**body, "instructions": _instr_val}
+                        elif _ic_ds.composed is not None:
+                            _instr_body = {
+                                **body,
+                                "instructions": build_instructions(
+                                    _instr_spec_ds,
+                                    _per_req_instr,
+                                    [],
+                                    framework_instructions=_framework_ds,
+                                ),
+                            }
+                        if _authored_ds and harness_name:
+                            _ds_caps = harness_capabilities().get(harness_name)
+                            _ds_delivery = (
+                                _ds_caps.instruction_delivery
+                                if _ds_caps is not None
+                                else InstructionDelivery.UNKNOWN
+                            )
+                            _ds_warn_key = (harness_name, _ds_delivery)
+                            _already_warned_ds = _ds_warn_key in _instruction_delivery_warned.get(
+                                conv_id, ()
+                            )
+                            if not _already_warned_ds:
+                                _instruction_delivery_warned.setdefault(conv_id, set()).add(
+                                    _ds_warn_key
+                                )
+                                if _ds_delivery in (
+                                    InstructionDelivery.NOT_DELIVERED,
+                                    InstructionDelivery.UNKNOWN,
+                                ):
+                                    _logger.warning(
+                                        "agent instructions not delivered for session=%s "
+                                        "harness=%s delivery=%s — authored instructions "
+                                        "accepted but have no delivery channel on this harness.",
+                                        conv_id,
+                                        harness_name,
+                                        _ds_delivery.value,
+                                        extra={"session_id": conv_id},
+                                    )
+            if dispatch is None:
+                _tool_spec_entry, _tool_spec_error = await _resolve_turn_spec_lazy()
+                if _tool_spec_error is not None:
+                    _error_type, _error_message = _tool_spec_error
+                    _surface_error = {
+                        "message": _error_message,
+                        "type": _error_type,
+                    }
+                    _publish_event(
+                        conv_id,
+                        {"type": "response.failed", "error": _surface_error},
+                    )
+                    _on_proxy_stream_end(conv_id, error=_surface_error)
+                    yield _response_failed_event(_surface_error)
+                    return
+                try:
+                    _spec_tools_ds = await _ensure_effective_session_tools(
+                        conv_id,
+                        cast(_SpecEntry | None, _tool_spec_entry),
+                    )
+                except RuntimeError as exc:
+                    _surface_error = {
+                        "message": "Failed to materialize required framework capabilities.",
+                        "type": type(exc).__name__,
+                    }
+                    _publish_event(
+                        conv_id,
+                        {"type": "response.failed", "error": _surface_error},
+                    )
+                    _on_proxy_stream_end(conv_id, error=_surface_error)
+                    yield _response_failed_event(_surface_error)
+                    return
+                _request_tools = body.get("tools")
+                _client_tools_ds = (
+                    cast(list[_JsonObject], _request_tools)
+                    if isinstance(_request_tools, list)
+                    else []
+                )
+                _effective_tools_ds = _merge_request_client_tools(
+                    _spec_tools_ds,
+                    _client_tools_ds,
+                )
+                _spec_tool_names_ds = {
+                    name
+                    for tool in _spec_tools_ds
+                    if isinstance(tool, dict) and (name := _schema_tool_name(tool)) is not None
+                }
+                _effective_client_side_tool_names = {
+                    name
+                    for tool in _client_tools_ds
+                    if isinstance(tool, dict)
+                    and (name := _schema_tool_name(tool)) is not None
+                    and name not in _spec_tool_names_ds
+                    and not is_framework_capability_tool_name(name)
+                }
+                _instr_body = dict(_instr_body)
+                if _effective_tools_ds:
+                    _instr_body["tools"] = _effective_tools_ds
+                else:
+                    # Never preserve unfiltered request schemas when the
+                    # authoritative surface is empty.
+                    _instr_body.pop("tools", None)
+                if is_native_harness(harness_name):
+                    _activate_native_lifecycle(conv_id, _effective_tools_ds)
+            _mcp_tool_names = set(_session_mcp_tool_names.get(conv_id, set()))
+            # Re-warn on every turn when session-create established a miss.
+            _ds_sa = _session_sub_agent_names.get(conv_id)
+            if _ds_sa and _session_sub_agent_resolved.get(conv_id) is False:
+                _warn_unresolved_sub_agent(conv_id, _ds_sa)
+            event_body = _wrap_as_message_event(_instr_body)
+            _response_id: str | None = None
+            _native_lifecycle = (
+                _session_autonomous_lifecycles.get(conv_id)
+                if is_native_harness(harness_name)
+                else None
+            )
+            _native_verification = (
+                _session_native_verification.get(conv_id)
+                if _native_lifecycle is not None
+                else None
+            )
+            _observed_lifecycle_calls: dict[str, tuple[str, _JsonObject]] = {}
+            _lifecycle_repair_message: Mapping[str, object] | None = None
+            try:
+                async with client.stream(
+                    "POST",
+                    f"/v1/sessions/{conv_id}/events",
+                    json=event_body,
+                    timeout=None,
+                ) as harness_resp:
+                    if harness_resp.status_code != 200:
+                        _logger.error(
+                            "harness rejected turn delivery for %s with status %d",
+                            conv_id,
+                            harness_resp.status_code,
+                            extra={"session_id": conv_id},
+                        )
+                        _fail_status = {
+                            "type": "response.failed",
+                            "error": {
+                                "status": harness_resp.status_code,
+                            },
+                        }
+                        _publish_event(
+                            conv_id,
+                            _fail_status,
+                        )
+                        _on_proxy_stream_end(
+                            conv_id,
+                            error={"status": harness_resp.status_code},
+                        )
+                        yield _response_failed_event({"status": harness_resp.status_code})
+                        return
+
+                    _omnigent_task_id = cast(str | None, body.get("task_id"))
+                    _buffer = ""
+                    _dispatch_tasks: list[_asyncio.Task[object]] = []
+                    # Sub-agent start edge → minted child id, so the completion
+                    # edge can address the child it created. Per-stream.
+                    _subagent_child_futures: dict[str, _asyncio.Future[str]] = {}
+                    # Sub-agent start edge → its title, so the completion edge can
+                    # author the summary message (assistant messages need one).
+                    _subagent_titles: dict[str, str] = {}
+                    # Sub-agent child_key → its latest transcript-post task, so the
+                    # mint / tool-call / completion posts for one child land in
+                    # order instead of racing.
+                    _subagent_post_chains: dict[str, _asyncio.Task[object]] = {}
+                    _text_acc: list[str] = []
+                    _stream_failed_error: _JsonObject | None = None
+                    async for chunk in harness_resp.aiter_text():
+                        _buffer += chunk
+                        while "\n\n" in _buffer:
+                            frame, _, _buffer = _buffer.partition("\n\n")
+                            raw_sse_bytes = (frame + "\n\n").encode("utf-8")
+
+                            data_line = next(
+                                (line for line in frame.splitlines() if line.startswith("data:")),
+                                None,
+                            )
+                            if data_line is not None:
+                                try:
+                                    event = _json.loads(data_line[5:].strip())
+                                except _json.JSONDecodeError:
+                                    event = None
+                            else:
+                                event = None
+
+                            _defer_publish = False
+                            _suppress_relay = False
+                            if event is not None:
+                                if event.get("type") == "response.created":
+                                    resp_obj = event.get("response") or {}
+                                    _response_id = resp_obj.get("id")
+                                    if _response_id and conv_id:
+                                        _resp_to_conv[_response_id] = conv_id
+                                        _live_response_id[conv_id] = _response_id
+                                        manager.mark_in_flight(conv_id, _response_id)
+
+                                _overflow = _is_context_overflow_error(event)
+                                if _overflow is not None:
+                                    raise _ContextWindowOverflow(*_overflow)
+
+                                _evt_type = event.get("type")
+                                if _evt_type == "injection.consumed":
+                                    _inj_id = event.get("injection_id")
+                                    _buf = _session_message_buffers.get(conv_id)
+                                    if _inj_id is not None and _buf:
+                                        _consumed = [
+                                            _m for _m in _buf if _m.get("injection_id") == _inj_id
+                                        ]
+                                        _remaining = [
+                                            _m for _m in _buf if _m.get("injection_id") != _inj_id
+                                        ]
+                                        _session_message_buffers[conv_id] = _remaining
+                                        for _m in _consumed:
+                                            _session_histories.setdefault(conv_id, []).append(
+                                                {
+                                                    "type": "message",
+                                                    "role": _m.get("role", "user"),
+                                                    "content": _m.get("content", []),
+                                                }
+                                            )
+                                    continue
+                                if _evt_type == "response.output_text.delta":
+                                    delta = event.get("delta")
+                                    if delta is not None:
+                                        _text_acc.append(delta)
+                                elif _evt_type == "response.completed":
+                                    _stream_failed_error = None
+                                    if _dispatch_tasks:
+                                        await _asyncio.gather(
+                                            *_dispatch_tasks,
+                                            return_exceptions=True,
+                                        )
+                                        _dispatch_tasks.clear()
+                                    # A terminal response cannot emit a later
+                                    # output echo on this stream. Drop any
+                                    # dedup markers that were not consumed.
+                                    _session_lifecycle_echo_suppressions.pop(conv_id, None)
+                                    _repair: Mapping[str, object] | None = None
+                                    _terminal_error: _JsonObject | None = None
+                                    if (
+                                        _native_verification is not None
+                                        and _native_verification.requires_verification
+                                    ):
+                                        _verification_spec_entry = _session_spec_cache.get(conv_id)
+                                        _verification_output = await execute_tool(
+                                            tool_name="sys_os_shell",
+                                            arguments=json.dumps(
+                                                {"command": _native_verification.command}
+                                            ),
+                                            server_client=server_client,
+                                            terminal_registry=terminal_registry,
+                                            resource_registry=resource_registry,
+                                            agent_spec=_unwrap_resolved_spec(
+                                                _verification_spec_entry
+                                            ),
+                                            conversation_id=conv_id,
+                                            task_id=_omnigent_task_id or _response_id,
+                                            agent_id=cast(str | None, body.get("agent_id")),
+                                            agent_name=cast(str | None, body.get("model")),
+                                            runner_workspace=_resolved_workdir_for_spec(
+                                                _verification_spec_entry,
+                                                runner_workspace,
+                                            ),
+                                            filesystem_registry=filesystem_registry,
+                                        )
+                                        _native_verification.record_tool_result(
+                                            _decode_framework_object(_verification_output)
+                                        )
+                                        if not _native_verification.is_verified:
+                                            if _native_verification.begin_repair():
+                                                _repair = _native_verification.repair_message()
+                                            else:
+                                                evidence = _native_verification.last_evidence
+                                                _rounds = _native_verification.max_repair_rounds
+                                                _exit_code = (
+                                                    evidence.exit_code if evidence else None
+                                                )
+                                                _terminal_error = _native_k7_terminal_error(
+                                                    _rounds,
+                                                    _exit_code,
+                                                )
+                                    if (
+                                        _repair is None
+                                        and _terminal_error is None
+                                        and _native_lifecycle is not None
+                                        and _native_lifecycle.requires_completion
+                                    ):
+                                        if _native_lifecycle.begin_repair():
+                                            _repair = _native_lifecycle.repair_message()
+                                        else:
+                                            _terminal_error = {
+                                                "code": "autonomous_lifecycle_incomplete",
+                                                "message": (
+                                                    "Native autonomous task lifecycle remained "
+                                                    "incomplete after "
+                                                    f"{_native_lifecycle.max_repair_rounds} "
+                                                    "repair rounds."
+                                                ),
+                                            }
+                                    if _text_acc:
+                                        _session_histories.setdefault(conv_id, []).append(
+                                            {
+                                                "type": "message",
+                                                "role": "assistant",
+                                                "content": [
+                                                    {
+                                                        "type": "output_text",
+                                                        "text": "".join(_text_acc),
+                                                    }
+                                                ],
+                                            }
+                                        )
+                                        _text_acc.clear()
+                                    if _repair is not None:
+                                        _lifecycle_repair_message = _repair
+                                        continue
+                                    if _terminal_error is not None:
+                                        event = {
+                                            "type": "response.failed",
+                                            "response": {
+                                                "status": "failed",
+                                                "error": _terminal_error,
+                                            },
+                                            "error": _terminal_error,
+                                        }
+                                        raw_sse_bytes = _encode_sse_event(event)
+                                        _stream_failed_error = _terminal_error
+                                        _evt_type = "response.failed"
+                                elif _evt_type == "response.failed":
+                                    _err = event.get("error") or (event.get("response") or {}).get(
+                                        "error"
+                                    )
+                                    _stream_failed_error = (
+                                        _err
+                                        if isinstance(_err, dict)
+                                        else {"message": "harness turn failed"}
+                                    )
+                                elif _evt_type == "response.output_item.done":
+                                    _item = event.get("item")
+                                    if isinstance(_item, dict):
+                                        _it = _item.get("type")
+                                        if _it == "function_call":
+                                            _session_histories.setdefault(conv_id, []).append(
+                                                {
+                                                    "type": "function_call",
+                                                    "call_id": _item["call_id"],
+                                                    "name": _item["name"],
+                                                    "arguments": _item["arguments"],
+                                                }
+                                            )
+                                            if _native_lifecycle is not None:
+                                                _call_id = _item.get("call_id")
+                                                _call_name = _item.get("name")
+                                                if isinstance(_call_id, str) and isinstance(
+                                                    _call_name, str
+                                                ):
+                                                    _observed_lifecycle_calls[_call_id] = (
+                                                        _call_name,
+                                                        _decode_framework_object(
+                                                            _item.get("arguments", "{}")
+                                                        ),
+                                                    )
+                                        elif _it == "function_call_output":
+                                            _session_histories.setdefault(conv_id, []).append(
+                                                {
+                                                    "type": "function_call_output",
+                                                    "call_id": _item["call_id"],
+                                                    "output": _item["output"],
+                                                }
+                                            )
+                                            if _native_lifecycle is not None:
+                                                _call_id = _item.get("call_id")
+                                                if isinstance(_call_id, str):
+                                                    suppressed_echoes = (
+                                                        _session_lifecycle_echo_suppressions.get(
+                                                            conv_id
+                                                        )
+                                                    )
+                                                    if (
+                                                        suppressed_echoes is not None
+                                                        and _call_id in suppressed_echoes
+                                                    ):
+                                                        # Another authoritative result path owns
+                                                        # lifecycle accounting for this call.
+                                                        suppressed_echoes.discard(_call_id)
+                                                        _observed_lifecycle_calls.pop(
+                                                            _call_id, None
+                                                        )
+                                                        if not suppressed_echoes:
+                                                            _session_lifecycle_echo_suppressions.pop(
+                                                                conv_id, None
+                                                            )
+                                                    else:
+                                                        observed = _observed_lifecycle_calls.pop(
+                                                            _call_id, None
+                                                        )
+                                                        if observed is not None:
+                                                            _record_native_lifecycle_result(
+                                                                conv_id,
+                                                                observed[0],
+                                                                observed[1],
+                                                                _item.get("output"),
+                                                            )
+                                elif _evt_type == "response.compaction.completed" and event.get(
+                                    "summary"
+                                ):
+                                    await _handle_harness_compaction(conv_id, event)
+
+                                if is_action_required(event):
+                                    tool_name = get_tool_name(event)
+                                    is_mcp = tool_name in _mcp_tool_names
+                                    _spec_for_dispatch_hint = _unwrap_resolved_spec(
+                                        _session_spec_cache.get(conv_id)
+                                    )
+                                    _is_spec_local = _is_spec_local_native_python_tool(
+                                        _spec_for_dispatch_hint,
+                                        tool_name,
+                                    )
+                                    if (
+                                        not _is_spec_local
+                                        and not is_mcp
+                                        and not should_dispatch_locally(tool_name)
+                                    ):
+                                        (
+                                            _spec_for_dispatch_hint_entry,
+                                            _lazy_hint_err,
+                                        ) = await _resolve_turn_spec_lazy()
+                                        if _lazy_hint_err is None:
+                                            _spec_for_dispatch_hint = _unwrap_resolved_spec(
+                                                _spec_for_dispatch_hint_entry
+                                            )
+                                            _is_spec_local = _is_spec_local_native_python_tool(
+                                                _spec_for_dispatch_hint,
+                                                tool_name,
+                                            )
+                                    _is_client_side = (
+                                        tool_name in _effective_client_side_tool_names
+                                    )
+                                    _should_dispatch = _should_dispatch_tool_locally(
+                                        tool_name,
+                                        dispatch=dispatch,
+                                        is_client_side=_is_client_side,
+                                        is_mcp=is_mcp,
+                                        is_runner_builtin=should_dispatch_locally(tool_name),
+                                        is_spec_local=_is_spec_local,
+                                    )
+                                    if (
+                                        not _should_dispatch
+                                        and _is_client_side
+                                        and _native_lifecycle is not None
+                                        and is_lifecycle_mutation_tool(tool_name)
+                                    ):
+                                        _client_call_id = get_call_id(event)
+                                        _client_arguments = _decode_framework_object(
+                                            get_arguments(event)
+                                        )
+                                        _client_denial = _native_lifecycle_preflight(
+                                            conv_id,
+                                            tool_name,
+                                            _client_arguments,
+                                        )
+                                        _pending_for_session = (
+                                            _session_pending_client_mutations.get(conv_id, {})
+                                        )
+                                        _already_recorded = (
+                                            _session_lifecycle_echo_suppressions.get(
+                                                conv_id, set()
+                                            )
+                                        )
+                                        if _client_denial is None and not _client_call_id:
+                                            _client_denial = {
+                                                "error": "invalid_client_mutation_call",
+                                                "message": (
+                                                    "Caller-side workspace mutation is blocked "
+                                                    "because its action has no call_id."
+                                                ),
+                                            }
+                                        elif _client_denial is None and (
+                                            _client_call_id in _pending_for_session
+                                            or _client_call_id in _already_recorded
+                                        ):
+                                            _client_denial = {
+                                                "error": "duplicate_client_mutation_call",
+                                                "message": (
+                                                    "Caller-side workspace mutation is blocked "
+                                                    "because its call_id is already active."
+                                                ),
+                                            }
+
+                                        # action_required was observed above as a generic
+                                        # function call. Its outcome is accounted for by
+                                        # this correlation boundary instead.
+                                        if _client_call_id:
+                                            _observed_lifecycle_calls.pop(_client_call_id, None)
+                                        if _client_denial is not None:
+                                            _defer_publish = True
+                                            _suppress_relay = True
+                                            event[_RUNNER_DISPATCHED_FIELD] = True
+                                            raw_sse_bytes = _encode_sse_event(event)
+                                            if not _client_call_id:
+                                                _error = cast(_JsonObject, dict(_client_denial))
+                                                _publish_event(
+                                                    conv_id,
+                                                    {
+                                                        "type": "response.failed",
+                                                        "error": _error,
+                                                    },
+                                                )
+                                                _on_proxy_stream_end(
+                                                    conv_id,
+                                                    error=_error,
+                                                    owner_response_id=_response_id,
+                                                )
+                                                yield _response_failed_event(_error)
+                                                return
+                                            _dispatch_tasks.append(
+                                                _asyncio.create_task(
+                                                    client.post(
+                                                        f"/v1/sessions/{conv_id}/events",
+                                                        json={
+                                                            "type": "tool_result",
+                                                            "call_id": _client_call_id,
+                                                            "output": json.dumps(_client_denial),
+                                                        },
+                                                        timeout=30.0,
+                                                    )
+                                                )
+                                            )
+                                        else:
+                                            _session_pending_client_mutations.setdefault(
+                                                conv_id, {}
+                                            )[_client_call_id] = (
+                                                tool_name,
+                                                _client_arguments,
+                                            )
+                                    if _should_dispatch and _response_id:
+                                        _defer_publish = True
+                                        (
+                                            _spec_for_dispatch_entry,
+                                            _lazy_err,
+                                        ) = await _resolve_turn_spec_lazy()
+                                        if _lazy_err is not None:
+                                            _err_type, _err_msg = _lazy_err
+                                            _fail = {
+                                                "type": "response.failed",
+                                                "error": {
+                                                    "message": _err_msg,
+                                                    "type": _err_type,
+                                                },
+                                            }
+                                            _publish_event(conv_id, _fail)
+                                            _on_proxy_stream_end(
+                                                conv_id,
+                                                error={
+                                                    "message": _err_msg,
+                                                    "type": _err_type,
+                                                },
+                                                owner_response_id=_response_id,
+                                            )
+                                            yield _response_failed_event(
+                                                {"message": _err_msg, "type": _err_type}
+                                            )
+                                            return
+                                        # A child re-dispatching after a runner
+                                        # restart must run sys_os_* in its own
+                                        # worktree, not the orchestrator's checkout.
+                                        await _ensure_child_workspace_binding(conv_id)
+                                        _dispatch_workdir = (
+                                            _resolved_workdir_for_spec(
+                                                _spec_for_dispatch_entry,
+                                                runner_workspace,
+                                            )
+                                            if _is_spec_local
+                                            else runner_workspace
+                                        )
+                                        _spec_for_dispatch = _unwrap_resolved_spec(
+                                            _spec_for_dispatch_entry
+                                        )
+                                        event[_RUNNER_DISPATCHED_FIELD] = True
+                                        raw_sse_bytes = _encode_sse_event(event)
+                                        _agent_id_for_dispatch = cast(
+                                            str | None, body.get("agent_id")
+                                        )
+                                        _dispatch_mcp = ProxyMcpManager(
+                                            conv_id,
+                                            server_client,
+                                            publish_event=_publish_event,
+                                        )
+                                        _call_id = get_call_id(event)
+                                        _arguments_text = get_arguments(event)
+                                        _arguments_object = _decode_framework_object(
+                                            _arguments_text
+                                        )
+                                        _dispatch_denial = _native_lifecycle_preflight(
+                                            conv_id,
+                                            tool_name,
+                                            _arguments_object,
+                                        )
+                                        if _dispatch_denial is not None:
+                                            _dispatch_tasks.append(
+                                                _asyncio.create_task(
+                                                    client.post(
+                                                        f"/v1/sessions/{conv_id}/events",
+                                                        json={
+                                                            "type": "tool_result",
+                                                            "call_id": _call_id,
+                                                            "output": json.dumps(_dispatch_denial),
+                                                        },
+                                                        timeout=30.0,
+                                                    )
+                                                )
+                                            )
+                                        else:
+                                            if _native_lifecycle is not None and _call_id:
+                                                # The local dispatch callback below owns the
+                                                # result; its normal harness echo is telemetry,
+                                                # not a second lifecycle transition.
+                                                _observed_lifecycle_calls.pop(_call_id, None)
+                                                _session_lifecycle_echo_suppressions.setdefault(
+                                                    conv_id, set()
+                                                ).add(_call_id)
+                                            _dispatch_task = _asyncio.create_task(
+                                                dispatch_tool_locally(
+                                                    tool_name=tool_name,
+                                                    call_id=_call_id,
+                                                    arguments=_arguments_text,
+                                                    response_id=_response_id,
+                                                    harness_client=client,
+                                                    server_client=server_client,
+                                                    terminal_registry=terminal_registry,
+                                                    resource_registry=resource_registry,
+                                                    agent_spec=_spec_for_dispatch,
+                                                    specialization_spec_resolver=_resolve_session_agent_spec,
+                                                    conversation_id=conv_id,
+                                                    task_id=_omnigent_task_id or _response_id,
+                                                    agent_id=_agent_id_for_dispatch,
+                                                    agent_name=cast(str | None, body.get("model")),
+                                                    runner_workspace=_dispatch_workdir,
+                                                    mcp_manager=cast(
+                                                        "RunnerMcpManager", _dispatch_mcp
+                                                    ),
+                                                    session_inbox=_session_inboxes.get(conv_id),
+                                                    session_async_tasks=_session_async_tasks.get(
+                                                        conv_id
+                                                    ),
+                                                    publish_event=_publish_event,
+                                                    filesystem_registry=filesystem_registry,
+                                                )
+                                            )
+                                            if _native_lifecycle is not None:
+
+                                                def _record_dispatch_result(
+                                                    completed: _asyncio.Task[str],
+                                                    *,
+                                                    name: str = tool_name,
+                                                    args: _JsonObject = _arguments_object,
+                                                ) -> None:
+                                                    if completed.cancelled():
+                                                        return
+                                                    try:
+                                                        output = completed.result()
+                                                    except Exception:  # noqa: BLE001 — observation is best-effort
+                                                        return
+                                                    _record_native_lifecycle_result(
+                                                        conv_id,
+                                                        name,
+                                                        args,
+                                                        output,
+                                                    )
+
+                                                _dispatch_task.add_done_callback(
+                                                    _record_dispatch_result
+                                                )
+                                            _dispatch_tasks.append(_dispatch_task)
+
+                                if _evt_type == "policy_evaluation.requested":
+                                    _eval_id = event.get("evaluation_id", "")
+                                    _eval_phase = event.get("phase", "")
+                                    _eval_data = event.get("data") or {}
+                                    _lifecycle_denial: Mapping[str, str] | None = None
+                                    if (
+                                        _native_lifecycle is not None
+                                        and _eval_phase == "PHASE_TOOL_CALL"
+                                        and isinstance(_eval_data, dict)
+                                    ):
+                                        _policy_tool_name = _eval_data.get("name")
+                                        _policy_arguments = _decode_framework_object(
+                                            _eval_data.get("arguments", {})
+                                        )
+                                        if isinstance(_policy_tool_name, str):
+                                            _lifecycle_denial = _native_lifecycle_preflight(
+                                                conv_id,
+                                                _policy_tool_name,
+                                                _policy_arguments,
+                                            )
+                                    _eval_request = event.get("request_data")
+                                    if not isinstance(_eval_request, dict):
+                                        _eval_request = None
+                                    _dispatch_tasks.append(
+                                        _asyncio.create_task(
+                                            _evaluate_policy_via_omnigent(
+                                                server_client=server_client,
+                                                harness_client=client,
+                                                conversation_id=conv_id,
+                                                evaluation_id=_eval_id,
+                                                phase=_eval_phase,
+                                                data=_eval_data,
+                                                request_data=_eval_request,
+                                                lifecycle_denial=_lifecycle_denial,
+                                                # A dead verdict-delivery channel
+                                                # parks the harness turn forever;
+                                                # route it to the recovery entry,
+                                                # binding THIS turn's response id
+                                                # so a delayed failure can't cancel
+                                                # a newer turn (ownership gate).
+                                                on_delivery_failure=functools.partial(
+                                                    _resync_turn_state_on_delivery_failure,
+                                                    response_id=_response_id,
+                                                ),
+                                            )
+                                        )
+                                    )
+                                    continue
+
+                                if _evt_type == "subagent.started":
+                                    # A harness reported spawning a sub-agent; mint
+                                    # a child session so it shows in the Subagents
+                                    # panel. Swallowed (never relayed to clients).
+                                    # The mint task heads the child's post chain, so
+                                    # its tool calls and summary land after it.
+                                    _sa_key = event.get("child_key", "")
+                                    if isinstance(_sa_key, str) and _sa_key:
+                                        _sa_start_future: _asyncio.Future[str] = (
+                                            _asyncio.get_running_loop().create_future()
+                                        )
+                                        _subagent_child_futures[_sa_key] = _sa_start_future
+                                        _subagent_titles[_sa_key] = event.get("title", "")
+                                        _sa_mint_task = _asyncio.create_task(
+                                            _mint_acp_subagent_child(
+                                                server_client,
+                                                parent_id=conv_id,
+                                                child_key=_sa_key,
+                                                title=event.get("title", ""),
+                                                task=event.get("task", ""),
+                                                child_id_future=_sa_start_future,
+                                            )
+                                        )
+                                        _subagent_post_chains[_sa_key] = _sa_mint_task
+                                        _dispatch_tasks.append(_sa_mint_task)
+                                    continue
+
+                                if _evt_type == "subagent.tool_call":
+                                    # A tool call the sub-agent ran; append it to the
+                                    # child's transcript, chained after the child's
+                                    # previous post so it stays ordered.
+                                    _sa_tc_key = event.get("child_key", "")
+                                    _sa_tc_future = (
+                                        _subagent_child_futures.get(_sa_tc_key)
+                                        if isinstance(_sa_tc_key, str)
+                                        else None
+                                    )
+                                    if _sa_tc_future is not None:
+                                        _sa_tc_task = _chain_acp_subagent_post(
+                                            _subagent_post_chains.get(_sa_tc_key),
+                                            _post_acp_subagent_tool_call(
+                                                server_client,
+                                                child_key=_sa_tc_key,
+                                                call_id=event.get("call_id", ""),
+                                                name=event.get("name", "tool"),
+                                                arguments=event.get("arguments", ""),
+                                                child_id_future=_sa_tc_future,
+                                                title=_subagent_titles.get(_sa_tc_key, ""),
+                                            ),
+                                        )
+                                        _subagent_post_chains[_sa_tc_key] = _sa_tc_task
+                                        _dispatch_tasks.append(_sa_tc_task)
+                                    continue
+
+                                if _evt_type == "subagent.completed":
+                                    _sa_done_key = event.get("child_key", "")
+                                    _sa_done_future = (
+                                        _subagent_child_futures.get(_sa_done_key)
+                                        if isinstance(_sa_done_key, str)
+                                        else None
+                                    )
+                                    if _sa_done_future is not None:
+                                        _sa_done_task = _chain_acp_subagent_post(
+                                            _subagent_post_chains.get(_sa_done_key),
+                                            _complete_acp_subagent_child(
+                                                server_client,
+                                                child_key=_sa_done_key,
+                                                ok=bool(event.get("ok", True)),
+                                                summary=event.get("summary", ""),
+                                                child_id_future=_sa_done_future,
+                                                title=_subagent_titles.get(_sa_done_key, ""),
+                                            ),
+                                        )
+                                        _subagent_post_chains[_sa_done_key] = _sa_done_task
+                                        _dispatch_tasks.append(_sa_done_task)
+                                    continue
+
+                            if event is None:
+                                yield raw_sse_bytes
+                                continue
+                            if not _defer_publish and event.get("type") != "response.created":
+                                _publish_event(conv_id, event)
+                            if _suppress_relay or (
+                                dispatch is not None and event.get(_RUNNER_DISPATCHED_FIELD)
+                            ):
+                                pass
+                            else:
+                                yield raw_sse_bytes
+
+                    if _dispatch_tasks:
+                        await _asyncio.gather(*_dispatch_tasks, return_exceptions=True)
+
+                if _lifecycle_repair_message is not None:
+                    repair_response = await _stream_message_to_harness(
+                        _framework_repair_turn_body(
+                            _instr_body,
+                            _lifecycle_repair_message,
+                        ),
+                        conv_id,
+                        dispatch=dispatch,
+                        internal_framework_repair=True,
+                    )
+                    if isinstance(repair_response, StreamingResponse):
+                        async for repair_chunk in repair_response.body_iterator:
+                            if isinstance(repair_chunk, str):
+                                yield repair_chunk.encode("utf-8")
+                            else:
+                                yield bytes(repair_chunk)
+                        return
+                    repair_error = {
+                        "code": "native_lifecycle_repair_delivery_failed",
+                        "message": "Failed to start the native lifecycle repair turn.",
+                    }
+                    _publish_event(
+                        conv_id,
+                        {"type": "response.failed", "error": repair_error},
+                    )
+                    _on_proxy_stream_end(
+                        conv_id,
+                        error=repair_error,
+                        owner_response_id=_response_id,
+                    )
+                    yield _response_failed_event(repair_error)
+                    return
+
+                _on_proxy_stream_end(
+                    conv_id, error=_stream_failed_error, owner_response_id=_response_id
+                )
+
+            except _ContextWindowOverflow as overflow:
+                _error = {
+                    "code": "context_length_exceeded",
+                    "message": (
+                        f"Context window exceeded: {overflow.actual_tokens} tokens "
+                        f"> {overflow.max_tokens} max"
+                    ),
+                    "type": "_ContextWindowOverflow",
+                }
+                _overflow_fail = {
+                    "type": "response.failed",
+                    "response": {"status": "failed", "error": _error},
+                    "error": _error,
+                }
+                _publish_event(conv_id, _overflow_fail)
+                _on_proxy_stream_end(conv_id, error=_error, owner_response_id=_response_id)
+                yield _response_failed_event(_error)
+
+            except (httpx.HTTPError, RuntimeError) as exc:
+                _logger.exception(
+                    "proxy stream connection error for %s: %s",
+                    conv_id,
+                    exc,
+                    extra={"session_id": conv_id},
+                )
+                _error = {
+                    "code": "connection_error",
+                    "message": "Harness stream connection error.",
+                    "type": type(exc).__name__,
+                }
+                _http_fail = {
+                    "type": "response.failed",
+                    "response": {"status": "failed", "error": _error},
+                    "error": _error,
+                }
+                _publish_event(conv_id, _http_fail)
+                _on_proxy_stream_end(conv_id, error=_error, owner_response_id=_response_id)
+                yield _response_failed_event(_error)
+
+        return StreamingResponse(
+            proxy_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/v1/sessions/{conversation_id}/execution-status")
+    async def get_session_execution_status(conversation_id: str) -> JSONResponse:
+        """Read session-local execution evidence without acquiring a harness.
+
+        No await separates these reads: a turn cannot advance between them.
+        Unknown state must not be used as confirmation of an emergency stop.
+        """
+        from omnigent.runner.os_shell_lifecycle import shell_lifecycle
+
+        unavailable = JSONResponse(
+            status_code=503, content={"error": "execution_status_unavailable"}
+        )
+        if process_manager is None:
+            return unavailable
+        try:
+            managed_active = process_manager.has_active_turn(conversation_id)
+            if not isinstance(managed_active, bool):
+                return unavailable
+            active = managed_active
+            if conversation_id in _active_turns:
+                turn = _active_turns[conversation_id]
+                if turn is None:
+                    active = True
+                elif isinstance(turn, asyncio.Task):
+                    active = active or not turn.done()
+                else:
+                    return unavailable
+            if _is_native_harness(conversation_id) and conversation_id in _native_pane_status:
+                pane_status = _native_pane_status[conversation_id]
+                if pane_status in ("launching", "running", "waiting"):
+                    active = True
+                elif pane_status not in ("idle", "failed"):
+                    return unavailable
+        except Exception:  # noqa: BLE001 - unreadable state cannot confirm cessation
+            return unavailable
+        drained = shell_lifecycle.drained(conversation_id)
+        return JSONResponse(
+            content={
+                "active": active or not drained,
+                "os_shells_drained": drained,
+                "os_admission_stopped": shell_lifecycle.admission_stopped(conversation_id),
+            }
+        )
+
+    @app.post("/v1/sessions/{conversation_id}/events")
+    async def post_session_events(
+        conversation_id: str,
+        request: Request,
+        stream: bool = Query(default=False),
+    ) -> Response:
+        if process_manager is None:
+            return JSONResponse(
+                status_code=501,
+                content={
+                    "error": "not_implemented",
+                    "detail": (
+                        "Runner /v1/sessions/{conv}/events needs a HarnessProcessManager; "
+                        "build with create_runner_app(process_manager=...) "
+                        "after calling await mgr.start()."
+                    ),
+                },
+            )
+
+        body = await request.json()
+        body_type = body.get("type") if isinstance(body, dict) else None
+        if body_type in ("message", "interrupt", "stop_session") or body_type is None:
+            interrupt_subagent_result_waits(conversation_id)
+        _logger.info(
+            "post_session_events: conv=%s type=%s active=%s buffer_len=%d content_types=%s "
+            "model_override=%s",
+            conversation_id,
+            body_type,
+            conversation_id in _active_turns,
+            len(_session_message_buffers.get(conversation_id, [])),
+            [b.get("type") for b in body.get("content", []) if isinstance(b, dict)]
+            if isinstance(body, dict)
+            else "N/A",
+            body.get("model_override") if isinstance(body, dict) else None,
+            extra={"session_id": conversation_id},
+        )
+        if body_type == "tool_result" and isinstance(body, dict):
+            # This is the runner-facing half of the server's
+            # function_call_output -> tool_result tunnel. Only call_ids that
+            # were registered while relaying an allowed client-side mutation
+            # may advance lifecycle state; unrelated/stale results remain
+            # ordinary harness traffic.
+            _result_call_id = body.get("call_id")
+            _result_output = body.get("output")
+            if isinstance(_result_call_id, str) and isinstance(_result_output, str):
+                _pending_for_session = _session_pending_client_mutations.get(conversation_id)
+                _pending_mutation = (
+                    _pending_for_session.pop(_result_call_id, None)
+                    if _pending_for_session is not None
+                    else None
+                )
+                if _pending_for_session is not None and not _pending_for_session:
+                    _session_pending_client_mutations.pop(conversation_id, None)
+                if _pending_mutation is not None:
+                    _record_native_lifecycle_result(
+                        conversation_id,
+                        _pending_mutation[0],
+                        _pending_mutation[1],
+                        _result_output,
+                    )
+                    _session_lifecycle_echo_suppressions.setdefault(conversation_id, set()).add(
+                        _result_call_id
+                    )
+        if body_type == "message" or body_type is None:
+            if not isinstance(body, dict):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_request",
+                        "detail": "session message body must be a JSON object",
+                    },
+                )
+            message_body = dict(body)
+            message_body["conversation_id"] = conversation_id
+
+            if _is_native_harness(conversation_id):
+                resource_registry.note_session_turn_started(conversation_id)
+
+            _seq = _ingest_next_seq.get(conversation_id, 0)
+            _ingest_next_seq[conversation_id] = _seq + 1
+            _cond = _ingest_cond.get(conversation_id)
+            if _cond is None:
+                _cond = asyncio.Condition()
+                _ingest_cond[conversation_id] = _cond
+            async with _cond:
+                while _ingest_now_serving.get(conversation_id, 0) != _seq:
+                    await _cond.wait()
+            try:
+                _raw_content = message_body.get("content")
+                if isinstance(_raw_content, list):
+                    message_body["content"] = await _resolve_forwarded_message_content(
+                        _raw_content,
+                        session_id=conversation_id,
+                        server_client=server_client,
+                    )
+
+                # A slot nothing alive owns must not strand this message.
+                _reconcile_orphaned_turn(conversation_id, trigger="message")
+                if conversation_id in _active_turns:
+                    _native = _is_native_harness(conversation_id)
+                    _awaiting_approval = pending_approvals.has_pending(conversation_id)
+                    _can_forward = (
+                        not _native
+                        and not _awaiting_approval
+                        and conversation_id in _live_response_id
+                    )
+                    if _can_forward:
+                        message_body["injection_id"] = f"inj_{uuid.uuid4().hex[:16]}"
+                    _logger.info(
+                        "post_session_events: buffering message for active turn conv=%s "
+                        "native=%s awaiting_approval=%s",
+                        conversation_id,
+                        _native,
+                        _awaiting_approval,
+                        extra={"session_id": conversation_id},
+                    )
+                    _session_message_buffers.setdefault(
+                        conversation_id,
+                        [],
+                    ).append(message_body)
+                    if _can_forward and process_manager is not None:
+                        try:
+                            _hc = await process_manager.get_client(conversation_id, "any")
+                            _injection_resp = await _hc.post(
+                                f"/v1/sessions/{conversation_id}/events",
+                                json=message_body,
+                                timeout=5.0,
+                            )
+                            if _injection_resp.status_code >= 400:
+                                _logger.warning(
+                                    "post_session_events: mid-turn injection forward rejected "
+                                    "conv=%s status=%s body=%s",
+                                    conversation_id,
+                                    _injection_resp.status_code,
+                                    _response_body_preview(_injection_resp),
+                                    extra={"session_id": conversation_id},
+                                )
+                            else:
+                                _logger.debug(
+                                    "post_session_events: mid-turn injection forward accepted "
+                                    "conv=%s status=%s",
+                                    conversation_id,
+                                    _injection_resp.status_code,
+                                    extra={"session_id": conversation_id},
+                                )
+                        except (httpx.HTTPError, RuntimeError, asyncio.TimeoutError):
+                            _logger.debug(
+                                "mid-turn injection forward failed for %s; "
+                                "LLM will see message on next turn",
+                                conversation_id,
+                                exc_info=True,
+                                extra={"session_id": conversation_id},
+                            )
+                    return JSONResponse(
+                        status_code=202,
+                        content={
+                            "status": "buffered",
+                            "detail": ("Message buffered; active turn will process it."),
+                        },
+                    )
+
+                new_item = {
+                    "type": "message",
+                    "role": message_body.get("role", "user"),
+                    "content": message_body.get("content", []),
+                }
+                if conversation_id in _session_histories:
+                    _session_histories[conversation_id].append(new_item)
+                else:
+                    persisted_item_id = message_body.get("persisted_item_id")
+                    loaded = await _load_history_as_input(
+                        conversation_id,
+                        drop_item_id=persisted_item_id,
+                    )
+                    loaded.append(new_item)
+                    _session_histories[conversation_id] = loaded
+
+                _begin_turn_slot(conversation_id)
+                _logger.info(
+                    "post_session_events: starting background turn conv=%s",
+                    conversation_id,
+                    extra={"session_id": conversation_id},
+                )
+
+                _publish_turn_status(conversation_id, "running")
+
+                if stream:
+                    response = await _stream_message_to_harness(message_body, conversation_id)
+                    if not isinstance(response, StreamingResponse):
+                        _on_proxy_stream_end(
+                            conversation_id,
+                            error={"message": "harness returned error response"},
+                        )
+                    return response
+
+                _turn_task = asyncio.create_task(
+                    _run_turn_bg(message_body, conversation_id),
+                    name=f"turn-{conversation_id}",
+                )
+                _active_turns[conversation_id] = _turn_task
+                _turn_task.add_done_callback(
+                    _background_tasks.discard,
+                )
+                _background_tasks.add(_turn_task)
+
+                return JSONResponse(
+                    status_code=202,
+                    content={
+                        "status": "accepted",
+                        "detail": "Turn started.",
+                    },
+                )
+            finally:
+                async with _cond:
+                    _ingest_now_serving[conversation_id] = _seq + 1
+                    _cond.notify_all()
+
+        if body_type == "interrupt":
+            # Compare-and-swap: a cancel names the turn it means. A relay that
+            # lands after a newer turn bound the slot, or a parent cancelling a
+            # dispatch that already ended, is a stale signal — refuse it as a
+            # no-op instead of killing whichever turn is live now.
+            _data = body.get("data") if isinstance(body, dict) else None
+            _data = _data if isinstance(_data, dict) else {}
+            _stale_reason: str | None = None
+            _expected_response = _data.get("expected_response_id")
+            _live_response = _live_response_id.get(conversation_id)
+            if (
+                isinstance(_expected_response, str)
+                and _live_response is not None
+                and _live_response != _expected_response
+            ):
+                _stale_reason = f"response {_expected_response} superseded by {_live_response}"
+            _expected_epoch = _data.get("expected_turn_epoch")
+            _current_epoch = _turn_bind_epoch.get(conversation_id, 0)
+            if (
+                _stale_reason is None
+                and isinstance(_expected_epoch, int)
+                and not isinstance(_expected_epoch, bool)
+                and _expected_epoch != _current_epoch
+            ):
+                _stale_reason = f"turn epoch {_expected_epoch} superseded by {_current_epoch}"
+            if _stale_reason is not None:
+                _logger.info(
+                    "interrupt for %s ignored as stale: %s",
+                    conversation_id,
+                    _stale_reason,
+                    extra={"session_id": conversation_id},
+                )
+                return JSONResponse(
+                    status_code=200,
+                    content={"interrupted": False, "stale": True, "reason": _stale_reason},
+                )
+            _harness = _session_harness_name(conversation_id)
+            _interrupt_resp = await _native_interrupt_runner.interrupt(_harness, conversation_id)
+            if _interrupt_resp is not None:
+                return _interrupt_resp
+            await _cancel_inprocess_turn(conversation_id)
+            return Response(status_code=204)
+
+        if body_type == "recover_orphaned_turn":
+            _recovered = _reconcile_orphaned_turn(conversation_id, trigger="explicit")
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "recovered": _recovered,
+                    "active_turn": conversation_id in _active_turns,
+                    "live_response_id": _live_response_id.get(conversation_id),
+                },
+            )
+
+        if body_type == "external_session_status":
+            data = body.get("data") if isinstance(body, dict) else None
+            status = data.get("status") if isinstance(data, dict) else None
+            forwarded_output = data.get("output") if isinstance(data, dict) else None
+            output = forwarded_output if isinstance(forwarded_output, str) else None
+            delivery_ack: _SubagentDeliveryAck | None = None
+            recovered_entry: _SubagentWorkEntry | None = None
+            if status in ("running", "waiting", "idle", "failed"):
+                resource_registry.note_external_session_status(conversation_id, status)
+                _fan_out_child_delta_to_parent(
+                    conversation_id,
+                    {"type": "session.status", "status": status},
+                    latest_assistant_text=output,
+                    allow_history_preview_fallback=False,
+                )
+            if status in ("idle", "failed"):
+                recovered_entry = await _ensure_subagent_work_entry(conversation_id)
+            if status == "idle":
+                delivery_ack = _mark_subagent_terminal_and_wake(
+                    conversation_id,
+                    status="completed",
+                    output=output if output is not None else "",
+                )
+            elif status == "failed":
+                delivery_ack = _mark_subagent_terminal_and_wake(
+                    conversation_id,
+                    status="failed",
+                    output=output or "Error: native sub-agent turn failed",
+                )
+            if delivery_ack is not None:
+                is_known = (
+                    conversation_id in _session_sub_agent_names or recovered_entry is not None
+                )
+                not_confirmed = _subagent_delivery_not_confirmed_response(
+                    delivery_ack,
+                    is_runner_known_subagent=is_known,
+                )
+                if not_confirmed is not None:
+                    return not_confirmed
+            return Response(status_code=204)
+
+        if body_type == "stop_session":
+            from omnigent.runner.os_shell_lifecycle import shell_lifecycle
+
+            shell_lifecycle.begin_stop(conversation_id)
+            stopped_epoch = _turn_bind_epoch.get(conversation_id, 0)
+            _harness = _session_harness_name(conversation_id)
+            cleanup = asyncio.create_task(shell_lifecycle.stop(conversation_id))
+            try:
+                _stop_resp = await _native_interrupt_runner.stop(_harness, conversation_id)
+                if _stop_resp is not None:
+                    return _stop_resp
+                await _cancel_inprocess_turn(conversation_id)
+            finally:
+                try:
+                    await asyncio.shield(cleanup)
+                finally:
+                    shell_lifecycle.end_stop(conversation_id)
+            # A yielded SDK turn has no cancellable task, but may still display
+            # waiting for children. Clear only that stopped generation's status.
+            if (
+                not _is_native_harness(conversation_id)
+                and _turn_bind_epoch.get(conversation_id, 0) == stopped_epoch
+                and conversation_id not in _active_turns
+                and process_manager.has_active_turn(conversation_id) is False
+                and _native_pane_status.get(conversation_id) in ("running", "waiting")
+            ):
+                _publish_turn_status(conversation_id, "idle")
+            return Response(status_code=204)
+
+        if body_type == "effort_change":
+            harness = _session_harness_name(conversation_id)
+            effort = body.get("effort") if isinstance(body, dict) else None
+            if effort is not None and not isinstance(effort, str):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_input",
+                        "detail": "Body 'effort' must be a string or null",
+                    },
+                )
+            # In-process harnesses apply the effort on their next turn, from the
+            # forwarded turn body (see ``_turn_reasoning``).
+            if effort:
+                _session_reasoning_effort[conversation_id] = effort
+            else:
+                _session_reasoning_effort.pop(conversation_id, None)
+            if harness in ("claude-native", "codex-native", "pi-native"):
+                if harness == "codex-native":
+                    return await _handle_codex_native_settings_update(
+                        conversation_id,
+                        {"effort": effort},
+                    )
+                if harness == "pi-native":
+                    return await _handle_pi_native_effort_change(
+                        conversation_id,
+                        effort,
+                    )
+                return await _handle_claude_native_effort_change(
+                    conversation_id,
+                    effort,
+                )
+            return Response(status_code=204)
+
+        if body_type == "model_change":
+            harness = _session_harness_name(conversation_id)
+            if harness in (
+                "claude-native",
+                "codex-native",
+                "cursor-native",
+                "opencode-native",
+                "kiro-native",
+                "pi-native",
+            ):
+                model = body.get("model") if isinstance(body, dict) else None
+                if model is not None and not isinstance(model, str):
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_input",
+                            "detail": "Body 'model' must be a string or null",
+                        },
+                    )
+                if harness == "codex-native":
+                    if model is None or not model.strip():
+                        return Response(status_code=204)
+                    return await _handle_codex_native_settings_update(
+                        conversation_id,
+                        {"model": model.strip()},
+                    )
+                if harness == "cursor-native":
+                    return await _handle_cursor_native_model_change(
+                        conversation_id,
+                        model,
+                    )
+                if harness == "opencode-native":
+                    return await _handle_opencode_native_model_change(
+                        conversation_id,
+                        model,
+                    )
+                if harness == "kiro-native":
+                    return await _handle_kiro_native_model_change(
+                        conversation_id,
+                        model,
+                    )
+                if harness == "pi-native":
+                    return await _handle_pi_native_model_change(
+                        conversation_id,
+                        model,
+                    )
+                return await _handle_claude_native_model_change(
+                    conversation_id,
+                    model,
+                )
+            return Response(status_code=204)
+
+        if body_type == "plan_mode_change":
+            harness = _session_harness_name(conversation_id)
+            if harness == "codex-native":
+                enabled = body.get("enabled") if isinstance(body, dict) else None
+                if not isinstance(enabled, bool):
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_input",
+                            "detail": "Body 'enabled' must be a boolean",
+                        },
+                    )
+                return await _handle_codex_native_plan_mode_change(
+                    conversation_id,
+                    enabled=enabled,
+                )
+            return Response(status_code=204)
+
+        if body_type == "permission_mode_change":
+            harness = _session_harness_name(conversation_id)
+            if harness == "claude-native":
+                mode = body.get("permission_mode") if isinstance(body, dict) else None
+                if mode is not None and not isinstance(mode, str):
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_input",
+                            "detail": "Body 'permission_mode' must be a string or null",
+                        },
+                    )
+                return await _handle_claude_native_permission_mode_change(
+                    conversation_id,
+                    mode,
+                )
+            return Response(status_code=204)
+
+        codex_goal_response = await codex_goal_runner.handle_event(
+            conversation_id,
+            body_type,
+            body,
+            session_harness_name=_session_harness_name,
+        )
+        if codex_goal_response is not None:
+            return codex_goal_response
+
+        if body_type == "compact":
+            if _session_harness_name(conversation_id) == "claude-native":
+                return await _handle_claude_native_compact(conversation_id)
+            if _session_harness_name(conversation_id) == "codex-native":
+                return await _handle_codex_native_compact(conversation_id)
+            if _session_harness_name(conversation_id) == "opencode-native":
+                return await _handle_opencode_native_compact(conversation_id)
+            if _session_harness_name(conversation_id) == "cursor-native":
+                return await _handle_cursor_native_compact(conversation_id)
+            if _session_harness_name(conversation_id) == "pi-native":
+                return await _handle_pi_native_compact(conversation_id)
+            if _session_harness_name(conversation_id) == "hermes-native":
+                return await _handle_hermes_native_compact(conversation_id)
+            if _session_harness_name(conversation_id) == "qwen-native":
+                return await _handle_qwen_native_compact(conversation_id)
+            return Response(status_code=204)
+
+        if body_type == "clear":
+            if _session_harness_name(conversation_id) == "opencode-native":
+                return await _handle_opencode_native_clear(conversation_id)
+            return Response(status_code=204)
+
+        if body_type == "cost_approval_popup":
+            elicitation_id = body.get("elicitation_id") if isinstance(body, dict) else None
+            message = body.get("message") if isinstance(body, dict) else None
+            policy_name = body.get("policy_name") if isinstance(body, dict) else None
+            if not isinstance(elicitation_id, str) or not elicitation_id:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_input",
+                        "detail": "Body 'elicitation_id' must be a non-empty string",
+                    },
+                )
+            popup_message = (
+                message if isinstance(message, str) and message else "Approval required"
+            )
+            popup_policy_name = (
+                policy_name if isinstance(policy_name, str) and policy_name else None
+            )
+            harness = _session_harness_name(conversation_id)
+            if harness == "claude-native":
+                return await _handle_claude_native_cost_popup(
+                    conversation_id, elicitation_id, popup_message, popup_policy_name
+                )
+            if harness == "codex-native":
+                return await _handle_codex_native_cost_popup(
+                    conversation_id, elicitation_id, popup_message, popup_policy_name
+                )
+            if harness == "opencode-native":
+                return await _handle_opencode_native_cost_popup(
+                    conversation_id, elicitation_id, popup_message, popup_policy_name
+                )
+            return Response(status_code=204)
+
+        if body_type == "policy_blocked_notice":
+            if _session_harness_name(conversation_id) == "opencode-native":
+                message = body.get("message") if isinstance(body, dict) else None
+                policy_name = body.get("policy_name") if isinstance(body, dict) else None
+                return await _handle_opencode_native_blocked_notice(
+                    conversation_id,
+                    message if isinstance(message, str) and message else "Blocked by policy.",
+                    policy_name if isinstance(policy_name, str) and policy_name else None,
+                )
+            return Response(status_code=204)
+
+        if body_type == "approval":
+            _data = body.get("data") or body
+            _elicit_action = _data.get("action", "")
+            pending_approvals.resolve(
+                _data.get("elicitation_id", ""),
+                _elicit_action == "accept",
+                conversation_id=conversation_id,
+            )
+            if _elicit_action == "decline":
+                try:
+                    _int_client = await process_manager.get_client(conversation_id, "any")
+                    await _int_client.post(
+                        f"/v1/sessions/{conversation_id}/events",
+                        json={"type": "interrupt"},
+                        timeout=5.0,
+                    )
+                except Exception:  # noqa: BLE001 — best-effort; deny path continues
+                    pass
+            body = {**_data, "type": "approval"}
+
+        try:
+            harness_client = await process_manager.get_client(conversation_id, "any")
+        except NoLiveHarnessError:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "no_live_harness",
+                    "detail": "no harness subprocess is running for this conversation",
+                },
+            )
+        except RuntimeError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "no_harness",
+                    "detail": _client_safe_error_detail(exc, context="harness lookup"),
+                },
+            )
+        try:
+            resp = await harness_client.post(
+                f"/v1/sessions/{conversation_id}/events",
+                json=body,
+                timeout=30.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": "harness_forward_failed",
+                    "detail": _client_safe_error_detail(exc, context="harness event forward"),
+                    "event_type": body_type,
+                },
+            )
+        return _forward_harness_response(resp)
+
+    async def _resolve_conversation_id(response_id: str) -> str | None:
+        return _resp_to_conv.get(response_id)
+
+    @app.get("/v1/sessions/{session_id}/resources")
+    async def list_session_resources(
+        session_id: str,
+        limit: int = Query(default=20, ge=1, le=1000),
+        after: str | None = Query(default=None),
+        before: str | None = Query(default=None),
+        order: str = Query(default="desc", pattern="^(asc|desc)$"),
+        type: str | None = Query(default=None),
+    ) -> JSONResponse:
+        from omnigent.entities.pagination import paginate_in_memory
+
+        spec = await _resolve_session_agent_spec(session_id)
+        full = resource_registry.list_resources(
+            session_id,
+            resource_type=cast(_ResourceType | None, type),
+            agent_spec=spec,
+        )
+        page = paginate_in_memory(
+            full.data,
+            id_fn=lambda r: r.id,
+            limit=limit,
+            after=after,
+            before=before,
+            order=order,
+        )
+        data = [session_resource_view_to_dict(r) for r in page.data]
+        return JSONResponse(
+            status_code=200,
+            content={
+                "object": "list",
+                "data": data,
+                "first_id": page.first_id,
+                "last_id": page.last_id,
+                "has_more": page.has_more,
+            },
+        )
+
+    def _build_typed_list_response(
+        session_id: str,
+        resource_type: _ResourceType,
+        *,
+        limit: int = 20,
+        after: str | None = None,
+        before: str | None = None,
+        order: str = "desc",
+    ) -> JSONResponse:
+        from omnigent.entities.pagination import paginate_in_memory
+
+        filtered = resource_registry.list_resources(
+            session_id,
+            resource_type=resource_type,
+        )
+        page = paginate_in_memory(
+            filtered.data,
+            id_fn=lambda r: r.id,
+            limit=limit,
+            after=after,
+            before=before,
+            order=order,
+        )
+        data = [session_resource_view_to_dict(r) for r in page.data]
+        return JSONResponse(
+            status_code=200,
+            content={
+                "object": "list",
+                "data": data,
+                "first_id": page.first_id,
+                "last_id": page.last_id,
+                "has_more": page.has_more,
+            },
+        )
+
+    @app.get("/v1/sessions/{session_id}/resources/environments")
+    async def list_session_environments(
+        session_id: str,
+        limit: int = Query(default=20, ge=1, le=1000),
+        after: str | None = Query(default=None),
+        before: str | None = Query(default=None),
+        order: str = Query(default="desc", pattern="^(asc|desc)$"),
+    ) -> JSONResponse:
+        return _build_typed_list_response(
+            session_id,
+            "environment",
+            limit=limit,
+            after=after,
+            before=before,
+            order=order,
+        )
+
+    def _environment_reach(root: str, agent_spec: AgentSpec | None) -> dict[str, object]:
+        """Describe what the default environment's file browsing can reach.
+
+        ``unconfined`` reports that no OS-level sandbox is applied, so the
+        environment's shell already reads anything the runner can and a
+        browser may range beyond the listed roots. ``roots`` always names
+        the grants the environment's own file tools reach, workspace first,
+        so a caller can anchor on the workspace and label the rest.
+
+        :param root: Resolved absolute environment root.
+        :param agent_spec: Agent spec for the session, if any.
+        :returns: JSON-ready ``{"unconfined": bool, "roots": [...]}``.
+        """
+        from omnigent.inner.sandbox import (
+            ReachableRoot,
+            is_unconfined,
+            reach_payload,
+            reachable_roots,
+            resolve_sandbox,
+        )
+
+        root_path = Path(root)
+        spec_os_env = getattr(agent_spec, "os_env", None) if agent_spec is not None else None
+        if spec_os_env is None:
+            # No spec to resolve (dev/standalone): report the root alone
+            # rather than guessing a wider reach.
+            return reach_payload(
+                [ReachableRoot(path=root_path, access="write", origin="cwd", kind="tree")],
+                unconfined=False,
+            )
+        policy = resolve_sandbox(spec_os_env, root_path)
+        return reach_payload(reachable_roots(root_path, policy), unconfined=is_unconfined(policy))
+
+    @app.get("/v1/sessions/{session_id}/resources/environments/{environment_id}")
+    async def get_session_environment(
+        session_id: str,
+        environment_id: str,
+    ) -> JSONResponse:
+        agent_spec = await _resolve_session_agent_spec(session_id)
+        resource = resource_registry.get_resource(
+            session_id,
+            environment_id,
+        )
+        if resource is None or resource.type != "environment":
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": {
+                        "code": "not_found",
+                        "message": f"Environment {environment_id!r} not found",
+                    }
+                },
+            )
+        content = session_resource_view_to_dict(resource)
+        if environment_id == DEFAULT_ENVIRONMENT_ID:
+            root = resource_registry.compute_default_env_root(session_id, agent_spec)
+            if root is not None:
+                raw_metadata = content.get("metadata")
+                metadata: dict[str, object] = (
+                    dict(cast(Mapping[str, object], raw_metadata))
+                    if isinstance(raw_metadata, Mapping)
+                    else {}
+                )
+                metadata["root"] = root
+                home = os.path.expanduser("~")
+                if os.path.isabs(home):
+                    metadata["home"] = home
+                metadata["reachable"] = _environment_reach(root, agent_spec)
+                content = {**content, "metadata": metadata}
+        return JSONResponse(
+            status_code=200,
+            content=content,
+        )
+
+    @app.get("/v1/sessions/{session_id}/resources/terminals")
+    async def list_session_terminals(
+        session_id: str,
+        limit: int = Query(default=20, ge=1, le=1000),
+        after: str | None = Query(default=None),
+        before: str | None = Query(default=None),
+        order: str = Query(default="desc", pattern="^(asc|desc)$"),
+    ) -> JSONResponse:
+        return _build_typed_list_response(
+            session_id,
+            "terminal",
+            limit=limit,
+            after=after,
+            before=before,
+            order=order,
+        )
+
+    @app.post("/v1/sessions/{session_id}/resources/terminals")
+    async def create_session_terminal(
+        session_id: str,
+        request: Request,
+    ) -> JSONResponse:
+        body = await request.json()
+        terminal_name = body.get("terminal")
+        session_key = body.get("session_key")
+        if not terminal_name or not session_key:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "code": "invalid_input",
+                        "message": ("'terminal' and 'session_key' are required"),
+                    }
+                },
+            )
+
+        _ensure_agent = native_coding_agent_for_terminal_name(terminal_name)
+        if (
+            body.get("ensure_native_terminal")
+            and _ensure_agent is not None
+            and session_key == "main"
+            # antigravity's ensure arm declined to auto-create when the request
+            # carried a spec (the CLI-wrapper launch path owns that case).
+            and not (terminal_name == "antigravity" and body.get("spec"))
+        ):
+            # Each native harness contributes only the ensure hooks that differ
+            # from the uniform base; a single _ensure_native_terminal call runs
+            # them. The 4 uniform harnesses (goose/kiro/hermes/qwen) need only the
+            # base context; pi/opencode/cursor/kimi/claude resolve an agent spec
+            # via build_context; codex/antigravity add an ownership check (and
+            # codex a one-shot policy-notice response wrap).
+            _ensure_locks = {
+                "claude": _claude_terminal_ensure_locks,
+                "codex": _codex_terminal_ensure_locks,
+                "pi": _pi_terminal_ensure_locks,
+                "cursor": _cursor_terminal_ensure_locks,
+                "kiro": _kiro_terminal_ensure_locks,
+                "antigravity": _antigravity_terminal_ensure_locks,
+                "opencode": _opencode_terminal_ensure_locks,
+                "goose": _goose_terminal_ensure_locks,
+                "hermes": _hermes_terminal_ensure_locks,
+                "qwen": _qwen_terminal_ensure_locks,
+                "kimi": _kimi_terminal_ensure_locks,
+            }[_ensure_agent.key]
+            persist_resource_event = body.get("persist_resource_event") is not False
+
+            def _publish_ensure_event(event_session_id: str, event: _JsonObject) -> None:
+                """Publish terminal readiness, optionally without durable history."""
+                event_type = event.get("type")
+                if not persist_resource_event and event_type in (
+                    "session.resource.created",
+                    "session.resource.deleted",
+                ):
+                    event = {**event, "persist_resource_event": False}
+                _publish_event(event_session_id, event)
+
+            _ensure_ctx = NativeLaunchContext(
+                session_id=session_id,
+                resource_registry=resource_registry,
+                publish_event=_publish_ensure_event,
+                server_client=server_client,
+                ensure_comment_relay=_ensure_comment_relay_started,
+            )
+            _ensure_build: (
+                Callable[[NativeLaunchContext], Awaitable[NativeLaunchContext]] | None
+            ) = None
+            _ensure_is_owned: (
+                Callable[[SessionResourceRegistry, SessionResourceView], bool] | None
+            ) = None
+            _ensure_finalize: Callable[[SessionResourceView], JSONResponse] | None = None
+            _ensure_conflict: str | None = None
+
+            if terminal_name == "claude":
+
+                async def _claude_ensure_build(
+                    ctx: NativeLaunchContext,
+                ) -> NativeLaunchContext:
+                    # Resolve the entry, not just the spec: a sub-agent session
+                    # must launch against its own bundle dir so --plugin-dir
+                    # carries its skills rather than the parent's.
+                    claude_entry = await _resolve_session_spec_entry(session_id)
+                    claude_agent_spec = _unwrap_resolved_spec(claude_entry)
+                    return dataclasses.replace(
+                        ctx,
+                        agent_spec=claude_entry,
+                        bundle_dir=_resolved_spec_workdir(claude_entry),
+                        agent_name=getattr(claude_agent_spec, "name", None),
+                        skills_filter=getattr(claude_agent_spec, "skills_filter", "all"),
+                        auth_token_factory=auth_token_factory,
+                        resolve_launch_config=lambda: _resolve_session_claude_launch_config(
+                            session_id
+                        ),
+                        record_launch_config=_session_claude_launch_configs.__setitem__,
+                    )
+
+                _ensure_build = _claude_ensure_build
+
+            elif terminal_name == "codex":
+
+                async def _codex_ensure_build(
+                    ctx: NativeLaunchContext,
+                ) -> NativeLaunchContext:
+                    # Entry, not bare spec: a sub-agent session's CODEX_HOME
+                    # skills must come from its own bundle dir.
+                    codex_entry = await _resolve_session_spec_entry(session_id)
+                    codex_agent_spec = _unwrap_resolved_spec(codex_entry)
+                    return dataclasses.replace(
+                        ctx,
+                        agent_spec=codex_entry,
+                        bundle_dir=_resolved_spec_workdir(codex_entry),
+                        skills_filter=getattr(codex_agent_spec, "skills_filter", "all"),
+                    )
+
+                _ensure_build = _codex_ensure_build
+                _ensure_is_owned = _is_runner_owned_codex_terminal
+                _ensure_finalize = lambda view: _codex_ensure_response_with_policy_notice(  # noqa: E731
+                    session_id, view
+                )
+                _ensure_conflict = (
+                    "Existing codex terminal is not a runner-owned Codex TUI "
+                    "and could not be closed."
+                )
+
+            elif terminal_name == "antigravity":
+                _ensure_is_owned = _is_runner_owned_antigravity_terminal
+                _ensure_conflict = (
+                    "Existing antigravity terminal is not a runner-owned agy TUI "
+                    "and could not be closed."
+                )
+
+            elif terminal_name in ("pi", "opencode"):
+                # pi/opencode resolve the spec unwrapped — a resolution error
+                # surfaces as a terminal-start error (the resolver does not
+                # swallow it).
+                async def _spec_ensure_build(
+                    ctx: NativeLaunchContext,
+                ) -> NativeLaunchContext:
+                    return dataclasses.replace(
+                        ctx, agent_spec=await _resolve_session_agent_spec(session_id)
+                    )
+
+                _ensure_build = _spec_ensure_build
+
+            elif terminal_name in ("cursor", "kimi"):
+
+                async def _spec_or_none_ensure_build(
+                    ctx: NativeLaunchContext,
+                ) -> NativeLaunchContext:
+                    return dataclasses.replace(
+                        ctx, agent_spec=await _resolve_session_agent_spec_or_none(session_id)
+                    )
+
+                _ensure_build = _spec_or_none_ensure_build
+
+            _ensure_result = await _ensure_native_terminal(
+                terminal_name,
+                _ensure_ctx,
+                ensure_locks=_ensure_locks,
+                build_context=_ensure_build,
+                is_owned=_ensure_is_owned,
+                conflict_message=_ensure_conflict,
+                finalize=_ensure_finalize,
+            )
+            if _ensure_result is not None:
+                return _ensure_result
+
+        from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+
+        cwd_override = body.get("cwd")
+        sandbox_override = body.get("sandbox")
+        spec = body.get("spec") or {}
+
+        agent_spec = await _resolve_session_agent_spec(session_id)
+        agent_os_env = getattr(agent_spec, "os_env", None) if agent_spec is not None else None
+
+        declared_terminal = None
+        if agent_spec is not None:
+            terminals_map = getattr(agent_spec, "terminals", None) or {}
+            declared_terminal = terminals_map.get(terminal_name)
+
+        if declared_terminal is not None:
+            from omnigent.tools.builtins.sys_terminal import (
+                _materialize_terminal_spec_for_launch,
+                _synthesize_parent_os_env,
+            )
+
+            default_root = resource_registry.compute_default_env_root(session_id, agent_spec)
+            env_spec = _materialize_terminal_spec_for_launch(declared_terminal, default_root)
+            agent_os_env = _synthesize_parent_os_env(agent_os_env, default_root)
+            cwd_override = cwd_override or spec.get("cwd")
+        else:
+            spec_cwd = spec.get("cwd")
+            if spec_cwd is None or spec_cwd in (".", "./"):
+                spec_cwd = resource_registry.compute_default_env_root(session_id, agent_spec)
+            env_spec = TerminalEnvSpec(
+                os_env=OSEnvSpec(
+                    type=spec.get("os_env_type", "caller_process"),
+                    cwd=spec_cwd,
+                    sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
+                ),
+                command=spec.get("command", "bash"),
+                args=spec.get("args", []),
+                env=spec.get("env", {}),
+                scrollback=spec.get("scrollback", 10000),
+                tmux_allow_passthrough=bool(spec.get("tmux_allow_passthrough", False)),
+                tmux_start_on_attach=bool(spec.get("tmux_start_on_attach", False)),
+            )
+        bridge_inject = bool(body.get("bridge_inject_dir"))
+        bridge_id = session_id
+        # Set only when this launch installed the relay, so a failure rolls
+        # back what it started and leaves a relay that was already serving
+        # the session (or that another path installed meanwhile) alone.
+        launched_relay: ClaudeNativeToolRelay | None = None
+        if bridge_inject:
+            bridge_id = await _claude_native_bridge_id_for_session(
+                server_client=server_client,
+                session_id=session_id,
+            )
+            relay_before = _session_comment_relays.get(session_id)
+            await _ensure_comment_relay_started(session_id, bridge_id=bridge_id)
+            relay_after = _session_comment_relays.get(session_id)
+            if relay_after is not None and (
+                relay_before is None or relay_before.relay is not relay_after.relay
+            ):
+                launched_relay = relay_after.relay
+
+        try:
+            launch_method = (
+                resource_registry.launch_required_terminal
+                if bridge_inject
+                else resource_registry.launch_auxiliary_terminal
+            )
+            resource_view = await launch_method(
+                session_id=session_id,
+                terminal_name=terminal_name,
+                session_key=session_key,
+                spec=env_spec,
+                cwd_override=cwd_override,
+                sandbox_override=sandbox_override,
+                parent_os_env=agent_os_env,
+                resource_role=(CLAUDE_NATIVE_TERMINAL_ROLE if bridge_inject else None),
+            )
+        except RuntimeError as exc:
+            if launched_relay is not None:
+                _discard_comment_relay(session_id, launched_relay)
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "error": {
+                        "code": "terminal_launch_failed",
+                        "message": _client_safe_error_detail(exc, context="terminal launch"),
+                    }
+                },
+            )
+
+        if bridge_inject:
+            _publish_tmux_target_for_bridge(
+                resource_registry=resource_registry,
+                session_id=session_id,
+                bridge_id=bridge_id,
+                terminal_name=terminal_name,
+                session_key=session_key,
+            )
+
+        return JSONResponse(
+            status_code=200,
+            content=session_resource_view_to_dict(resource_view),
+        )
+
+    async def _ensure_native_terminal_for_turn(conv_id: str, harness_name: str | None) -> None:
+        """Re-create a reaped native pane before forwarding a turn (#1349 self-heal).
+
+        The native-pane idle reaper may reclaim an idle pane while a session sits
+        between turns. ``NativeServerHarness.run_turn`` forwards into the live
+        pane and assumes it exists, so a turn arriving WITHOUT a client handshake
+        (a sub-agent or API forward to a long-idle session) would otherwise inject
+        into a dead tmux target and lose the message. This re-ensures the pane
+        first. Idempotent: a no-op when the harness is not a native CLI harness or
+        the pane is already live. Reuses ``create_session_terminal``'s
+        ``ensure_native_terminal`` path, so the pane resumes via the vendor CLI's
+        own ``--resume`` (no fresh-start, no lost history).
+
+        Detection has two layers: (1) the reaper POPPING the registry entry
+        when it reaps (``registry.close()`` -> ``get()`` returns ``None``),
+        and (2) an ``is_alive()`` probe when the registry entry exists, catching
+        crashed-but-registered panes (tmux killed externally without
+        ``close()``). The probe runs only when a turn arrives, not on a
+        poll. Every native short-name this can target has a matching
+        ``ensure_native_terminal`` branch in ``create_session_terminal``
+        (kept in lockstep with ``harness_aliases.NATIVE_HARNESSES``).
+        """
+        terminal_name = native_terminal_name(harness_name)
+        if terminal_name is None:
+            return
+        terminal_registry = resource_registry.terminal_registry if resource_registry else None
+        if terminal_registry is None:
+            return
+        instance = terminal_registry.get(conv_id, terminal_name, "main")
+        if instance is not None:
+            if await instance.is_alive():
+                return  # pane is registered and alive — nothing to heal
+            _logger.info(
+                "native pane registered but dead for conv=%s harness=%s; closing stale entry",
+                conv_id,
+                harness_name,
+                extra={"session_id": conv_id},
+            )
+            # Re-check the registry before closing: a concurrent ensure/recreate
+            # path may have already replaced this entry with a live pane between
+            # our get() and now.  Only close if the registry still points at the
+            # same dead instance we just probed.
+            current = terminal_registry.get(conv_id, terminal_name, "main")
+            if current is instance:
+                try:
+                    await terminal_registry.close(conv_id, terminal_name, "main")
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _logger.warning(
+                        "failed to close stale native pane for conv=%s; proceeding to re-create",
+                        conv_id,
+                        exc_info=True,
+                        extra={"session_id": conv_id},
+                    )
+            else:
+                _logger.info(
+                    "stale entry already replaced for conv=%s; skipping close",
+                    conv_id,
+                    extra={"session_id": conv_id},
+                )
+        _logger.info(
+            "native pane missing for conv=%s harness=%s; re-ensuring before turn (#1349)",
+            conv_id,
+            harness_name,
+            extra={"session_id": conv_id},
+        )
+        try:
+            resp = await create_session_terminal(
+                conv_id,
+                cast(
+                    Request,
+                    _BodyRequest(
+                        {
+                            "terminal": terminal_name,
+                            "session_key": "main",
+                            "ensure_native_terminal": True,
+                        }
+                    ),
+                ),
+            )
+        except Exception:
+            _logger.exception(
+                "native pane self-heal failed for conv=%s",
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+            return
+        status = getattr(resp, "status_code", 200)
+        if status >= 400:
+            _logger.warning(
+                "native pane self-heal returned status %s for conv=%s (%s)",
+                status,
+                conv_id,
+                terminal_name,
+                extra={"session_id": conv_id},
+            )
+
+    @app.get("/v1/sessions/{session_id}/resources/terminals/{terminal_id}")
+    async def get_session_terminal(
+        session_id: str,
+        terminal_id: str,
+    ) -> JSONResponse:
+        resource = await resource_registry.get_terminal_resource(
+            session_id,
+            terminal_id,
+        )
+        if resource is None:
+            _log_terminal_lookup_miss(resource_registry, session_id, terminal_id)
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": {
+                        "code": "not_found",
+                        "message": (f"Terminal {terminal_id!r} not found"),
+                    }
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content=session_resource_view_to_dict(resource),
+        )
+
+    @app.post("/v1/sessions/{session_id}/resources/terminals/{terminal_id}/transfer")
+    async def transfer_session_terminal(
+        session_id: str,
+        terminal_id: str,
+        request: Request,
+    ) -> JSONResponse:
+        body = await request.json()
+        target_session_id = body.get("target_session_id") if isinstance(body, dict) else None
+        if not isinstance(target_session_id, str) or not target_session_id:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "code": "invalid_input",
+                        "message": "'target_session_id' is required",
+                    }
+                },
+            )
+        try:
+            resource = await resource_registry.transfer_terminal(
+                source_session_id=session_id,
+                target_session_id=target_session_id,
+                terminal_id=terminal_id,
+            )
+        except RuntimeError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": {
+                        "code": "resource_conflict",
+                        "message": _client_safe_error_detail(exc, context="terminal transfer"),
+                    }
+                },
+            )
+        if resource is None:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": {
+                        "code": "not_found",
+                        "message": f"Terminal {terminal_id!r} not found",
+                    }
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content=session_resource_view_to_dict(resource),
+        )
+
+    @app.delete("/v1/sessions/{session_id}/resources/terminals/{terminal_id}")
+    async def delete_session_terminal(
+        session_id: str,
+        terminal_id: str,
+    ) -> JSONResponse:
+        closed = await resource_registry.close_terminal(
+            session_id,
+            terminal_id,
+        )
+        if not closed:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": {
+                        "code": "not_found",
+                        "message": (f"Terminal {terminal_id!r} not found"),
+                    }
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "id": terminal_id,
+                "object": "session.resource.deleted",
+                "deleted": True,
+            },
+        )
+
+    async def _recreate_repl_terminal(
+        session_id: str, terminal_id: str
+    ) -> TerminalListEntry | None:
+        if resource_registry is None or resource_registry.terminal_registry is None:
+            return None
+        registry = resource_registry.terminal_registry
+        lock = _repl_terminal_ensure_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            existing = registry.get(session_id, _REPL_TERMINAL_NAME, _REPL_TERMINAL_SESSION_KEY)
+            if existing is None or not existing.running or not await existing.is_alive():
+                await registry.close(session_id, _REPL_TERMINAL_NAME, _REPL_TERMINAL_SESSION_KEY)
+                try:
+                    repl_agent_spec = await _resolve_session_agent_spec(session_id)
+                except OmnigentError:
+                    repl_agent_spec = None
+                try:
+                    await _auto_create_repl_terminal(
+                        session_id,
+                        resource_registry,
+                        _publish_event,
+                        server_client=server_client,
+                        agent_spec=repl_agent_spec,
+                    )
+                except Exception:
+                    _logger.exception(
+                        "Failed to recreate omnigent REPL terminal for %s",
+                        session_id,
+                    )
+                    return None
+        return resolve_terminal_entry_by_resource_id(session_id, terminal_id, registry)
+
+    async def _recreate_qwen_terminal(
+        session_id: str, terminal_id: str
+    ) -> TerminalListEntry | None:
+        if resource_registry is None or resource_registry.terminal_registry is None:
+            return None
+        registry = resource_registry.terminal_registry
+        lock = _qwen_terminal_ensure_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            existing = registry.get(session_id, "qwen", "main")
+            if existing is None or not existing.running or not await existing.is_alive():
+                await registry.close(session_id, "qwen", "main")
+                try:
+                    await _auto_create_qwen_terminal(
+                        session_id,
+                        resource_registry,
+                        _publish_event,
+                        server_client=server_client,
+                        ensure_comment_relay=_ensure_comment_relay_started,
+                    )
+                except Exception:
+                    _logger.exception(
+                        "Failed to recreate omnigent qwen terminal for %s",
+                        session_id,
+                    )
+                    return None
+        return resolve_terminal_entry_by_resource_id(session_id, terminal_id, registry)
+
+    @app.websocket("/v1/sessions/{session_id}/resources/terminals/{terminal_id}/attach")
+    async def terminal_resource_attach_ws(
+        websocket: WebSocket,
+        session_id: str,
+        terminal_id: str,
+        read_only: bool = Query(default=False),
+    ) -> None:
+        await websocket.accept()
+        entry = resolve_terminal_entry_by_resource_id(
+            session_id,
+            terminal_id,
+            terminal_registry,
+        )
+        terminal_role = (
+            resource_registry.terminal_resource_role(session_id, terminal_id)
+            if resource_registry is not None
+            else None
+        )
+        if entry is None or not entry.instance.running or not await entry.instance.is_alive():
+            if terminal_role == OMNIGENT_REPL_TERMINAL_ROLE:
+                entry = await _recreate_repl_terminal(session_id, terminal_id)
+            elif terminal_role == QWEN_NATIVE_TERMINAL_ROLE:
+                entry = await _recreate_qwen_terminal(session_id, terminal_id)
+            else:
+                entry = None
+            if entry is None:
+                await websocket.close(
+                    code=WS_CLOSE_TERMINAL_NOT_FOUND,
+                    reason="terminal resource not found or not running",
+                )
+                return
+        _repop_task = asyncio.create_task(
+            _repop_pending_cost_popup_on_attach(
+                session_id,
+                str(entry.instance.socket_path),
+                entry.instance.tmux_target,
+            )
+        )
+        _COST_POPUP_REPOP_TASKS.add(_repop_task)
+        _repop_task.add_done_callback(_COST_POPUP_REPOP_TASKS.discard)
+        await bridge_tmux_control_to_websocket(
+            websocket,
+            socket_path=str(entry.instance.socket_path),
+            tmux_target=entry.instance.tmux_target,
+            read_only=read_only,
+            on_client_interaction=entry.instance.note_client_interaction,
+        )
+
+    # Reused by the loopback direct-attach listener (see
+    # ``omnigent.runner.direct_attach``): same attach handler served on a
+    # token-gated 127.0.0.1 port so a same-machine browser can skip the
+    # server relay.
+    app.state.terminal_attach_handler = terminal_resource_attach_ws
+
+    async def _require_os_env(session_id: str) -> AgentSpec | None:
+        spec = await _resolve_session_agent_spec(session_id)
+        if spec is not None and getattr(spec, "os_env", None) is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Session agent has no os_env configured; filesystem API unavailable.",
+            )
+        return spec
+
+    @app.get("/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem")
+    async def list_environment_root(
+        session_id: str,
+        environment_id: str,
+        limit: int = Query(default=20, ge=1, le=1000),
+        after: str | None = Query(default=None),
+        before: str | None = Query(default=None),
+        order: str = Query(default="desc", pattern="^(asc|desc)$"),
+    ) -> JSONResponse:
+        await _require_os_env(session_id)
+        return await _fs_list_or_read(
+            session_id,
+            environment_id,
+            "",
+            limit=limit,
+            after=after,
+            before=before,
+            order=order,
+        )
+
+    @app.get("/v1/sessions/{session_id}/resources/environments/{environment_id}/search")
+    async def search_environment_files(
+        session_id: str,
+        environment_id: str,
+        q: str = Query(min_length=1, pattern=r".*\S.*"),
+        include: str | None = Query(default=None),
+        exclude: str | None = Query(default=None),
+        limit: int = Query(default=500, ge=1, le=500),
+    ) -> JSONResponse:
+        return await _fs_search(
+            session_id,
+            environment_id,
+            "",
+            q=q,
+            include=include,
+            exclude=exclude,
+            limit=limit,
+        )
+
+    @app.get(
+        "/v1/sessions/{session_id}/resources/environments/{environment_id}/search/{path:path}"
+    )
+    async def search_environment_files_under(
+        session_id: str,
+        environment_id: str,
+        path: str,
+        q: str = Query(min_length=1, pattern=r".*\S.*"),
+        include: str | None = Query(default=None),
+        exclude: str | None = Query(default=None),
+        limit: int = Query(default=500, ge=1, le=500),
+    ) -> JSONResponse:
+        """Search under a directory, so results match what the tree shows."""
+        return await _fs_search(
+            session_id,
+            environment_id,
+            path,
+            q=q,
+            include=include,
+            exclude=exclude,
+            limit=limit,
+        )
+
+    async def _fs_search(
+        session_id: str,
+        environment_id: str,
+        path: str,
+        *,
+        q: str,
+        include: str | None,
+        exclude: str | None,
+        limit: int,
+    ) -> JSONResponse:
+        from omnigent.runner.environment_filesystem import (
+            CallerProcessFilesystem,
+            split_glob_list,
+        )
+
+        include_patterns = split_glob_list(include)
+        exclude_patterns = split_glob_list(exclude)
+
+        agent_spec = await _require_os_env(session_id)  # also resolves spec
+        await _ensure_session_registered(session_id)
+        env = resource_registry.resolve_environment(session_id, environment_id, agent_spec)
+        fs = CallerProcessFilesystem(env)
+        entries, truncated = await fs.search_files(
+            q,
+            path=path,
+            include=include_patterns,
+            exclude=exclude_patterns,
+            limit=limit,
+        )
+        data = [_fs_entry_to_dict(e) for e in entries]
+        return JSONResponse(
+            status_code=200,
+            content={
+                "object": "list",
+                "base": str(fs._resolve(path)),
+                "data": data,
+                "has_more": len(entries) >= limit,
+                # The scan budget ran out before the tree did, so "no matches"
+                # here would be a lie — the caller must be able to say so.
+                "truncated": truncated,
+            },
+        )
+
+    @app.get("/v1/sessions/{session_id}/resources/environments/{environment_id}/changes")
+    async def list_filesystem_changes(
+        session_id: str,
+        environment_id: str,  # noqa: ARG001
+    ) -> JSONResponse:
+        import asyncio as _asyncio
+
+        from omnigent.runtime.filesystem_registry import GitStatusUnavailable
+
+        await _require_os_env(session_id)
+        await _ensure_session_registered(session_id)
+        session_registry = await _resolve_session_fs_registry(session_id)
+        try:
+            # ``list_changed_files`` shells out to ``git status`` synchronously,
+            # which on a large repo (cold untracked cache) can take seconds.
+            # Offload to a thread so it never blocks the event loop — a blocked
+            # loop can't answer the server's runner-stream relay probe and the
+            # session's first turn 503s with runner_unavailable.
+            raw_changes = (
+                await _asyncio.to_thread(
+                    session_registry.list_changed_files,
+                    session_id,
+                    limit=10_000,
+                )
+                if session_registry is not None
+                else []
+            )
+        except GitStatusUnavailable as exc:
+            return JSONResponse(
+                status_code=500,
+                content={"error": {"code": "git_status_failed", "message": exc.reason}},
+            )
+        data = [
+            {
+                "object": "session.environment.filesystem.entry",
+                "path": rec["path"],
+                "name": rec["path"].split("/")[-1],
+                "status": rec["status"],
+                "bytes": rec.get("bytes"),
+                "modified_at": rec.get("modified_at"),
+                "lines_added": rec.get("lines_added"),
+                "lines_removed": rec.get("lines_removed"),
+            }
+            for rec in raw_changes
+        ]
+        return JSONResponse(
+            status_code=200,
+            content={"object": "list", "data": data, "has_more": False},
+        )
+
+    @app.get(
+        "/v1/sessions/{session_id}/resources/environments"
+        "/{environment_id}/diff/{relative_path:path}"
+    )
+    async def read_environment_file_diff(
+        session_id: str,
+        environment_id: str,
+        relative_path: str,
+    ) -> JSONResponse:
+        agent_spec = await _require_os_env(session_id)
+        await _ensure_session_registered(session_id)
+        session_registry = await _resolve_session_fs_registry(session_id)
+
+        from omnigent.entities.environment_filesystem import InvalidPath
+        from omnigent.runner.environment_filesystem import _validate_path
+
+        try:
+            relative_path = _validate_path(relative_path)
+        except InvalidPath as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "code": "invalid_path",
+                        "message": str(exc),
+                    }
+                },
+            )
+        if not relative_path:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "code": "invalid_path",
+                        "message": "Cannot diff the environment root",
+                    }
+                },
+            )
+
+        import asyncio as _asyncio
+
+        from omnigent.runtime.filesystem_registry import GitStatusUnavailable
+
+        try:
+            # Offloaded like list_filesystem_changes: get_changed_file shells out
+            # to git (status + show) synchronously, so keep it off the loop.
+            record = (
+                await _asyncio.to_thread(
+                    session_registry.get_changed_file, session_id, relative_path
+                )
+                if session_registry is not None
+                else None
+            )
+        except GitStatusUnavailable as exc:
+            return JSONResponse(
+                status_code=500,
+                content={"error": {"code": "git_status_failed", "message": exc.reason}},
+            )
+        if record is None:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": {
+                        "code": "not_found",
+                        "message": (
+                            f"Path {relative_path!r} is not in the "
+                            "changed-files registry for this session"
+                        ),
+                    }
+                },
+            )
+        is_deleted = record.get("status") == "deleted"
+
+        before: str | None = (
+            await _asyncio.to_thread(session_registry.get_baseline, relative_path)
+            if session_registry is not None
+            else None
+        )
+
+        from omnigent.runner.environment_filesystem import CallerProcessFilesystem
+
+        after: str | None = None
+        if not is_deleted:
+            env = resource_registry.resolve_environment(session_id, environment_id, agent_spec)
+            fs = CallerProcessFilesystem(env)
+            content = await fs.read(relative_path, limit=None)
+            after = content.data.decode(content.encoding or "utf-8", errors="replace")
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "object": "session.environment.filesystem.file_diff",
+                "path": relative_path,
+                "before": before,
+                "after": after,
+            },
+        )
+
+    @app.get(
+        "/v1/sessions/{session_id}/resources/environments"
+        "/{environment_id}/filesystem/{relative_path:path}"
+    )
+    async def read_or_list_environment_path(
+        session_id: str,
+        environment_id: str,
+        relative_path: str,
+        limit: int = Query(default=20, ge=1, le=1000),
+        after: str | None = Query(default=None),
+        before: str | None = Query(default=None),
+        order: str = Query(default="desc", pattern="^(asc|desc)$"),
+    ) -> JSONResponse:
+        await _require_os_env(session_id)
+        return await _fs_list_or_read(
+            session_id,
+            environment_id,
+            relative_path,
+            limit=limit,
+            after=after,
+            before=before,
+            order=order,
+        )
+
+    @app.put(
+        "/v1/sessions/{session_id}/resources/environments"
+        "/{environment_id}/filesystem/{relative_path:path}"
+    )
+    async def write_environment_file(
+        session_id: str,
+        environment_id: str,
+        relative_path: str,
+        request: Request,
+    ) -> JSONResponse:
+        from omnigent.runner.environment_filesystem import (
+            CallerProcessFilesystem,
+        )
+
+        agent_spec = await _require_os_env(session_id)
+        env = resource_registry.resolve_environment(
+            session_id,
+            environment_id,
+            agent_spec,
+        )
+        fs = CallerProcessFilesystem(env)
+        body = await request.json()
+        content_str = body.get("content", "")
+        encoding = body.get("encoding", "utf-8")
+        create_parents = body.get("create_parents", True)
+        content_bytes = content_str.encode(encoding)
+        try:
+            existing = await fs.read(relative_path, limit=None)
+            if existing.encoding and filesystem_registry is not None:
+                filesystem_registry.seed_snapshot(
+                    relative_path,
+                    existing.data.decode(existing.encoding, errors="replace"),
+                    session_id=session_id,
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        result = await fs.write(
+            relative_path,
+            content_bytes,
+            create_parents=create_parents,
+        )
+        if filesystem_registry is not None:
+            filesystem_registry.record_change(relative_path, result.operation, session_id)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "object": "session.environment.filesystem.write_result",
+                "operation": result.operation,
+                "path": result.path,
+                "created": result.created,
+                "bytes_written": result.bytes_written,
+                "entry": _fs_entry_to_dict(result.entry) if result.entry else None,
+            },
+        )
+
+    @app.patch(
+        "/v1/sessions/{session_id}/resources/environments"
+        "/{environment_id}/filesystem/{relative_path:path}"
+    )
+    async def edit_environment_file(
+        session_id: str,
+        environment_id: str,
+        relative_path: str,
+        request: Request,
+    ) -> JSONResponse:
+        from omnigent.entities.environment_filesystem import (
+            TextEditRequest,
+        )
+        from omnigent.runner.environment_filesystem import (
+            CallerProcessFilesystem,
+        )
+
+        agent_spec = await _require_os_env(session_id)
+        env = resource_registry.resolve_environment(
+            session_id,
+            environment_id,
+            agent_spec,
+        )
+        fs = CallerProcessFilesystem(env)
+        try:
+            existing = await fs.read(relative_path, limit=None)
+            if existing.encoding and filesystem_registry is not None:
+                filesystem_registry.seed_snapshot(
+                    relative_path,
+                    existing.data.decode(existing.encoding, errors="replace"),
+                    session_id=session_id,
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        body = await request.json()
+        edit_req = TextEditRequest(
+            old_text=body.get("old_text"),
+            new_text=body.get("new_text"),
+            replace_all=body.get("replace_all", False),
+        )
+        result = await fs.edit_text(relative_path, edit_req)
+        if filesystem_registry is not None:
+            filesystem_registry.record_change(relative_path, result.operation, session_id)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "object": "session.environment.filesystem.edit_result",
+                "operation": result.operation,
+                "path": result.path,
+                "replacements": result.replacements,
+                "bytes_before": result.bytes_before,
+                "bytes_after": result.bytes_after,
+                "entry": _fs_entry_to_dict(result.entry) if result.entry else None,
+            },
+        )
+
+    @app.delete(
+        "/v1/sessions/{session_id}/resources/environments"
+        "/{environment_id}/filesystem/{relative_path:path}"
+    )
+    async def delete_environment_path(
+        session_id: str,
+        environment_id: str,
+        relative_path: str,
+        recursive: bool = Query(default=False),
+    ) -> JSONResponse:
+        from omnigent.runner.environment_filesystem import (
+            CallerProcessFilesystem,
+        )
+
+        agent_spec = await _require_os_env(session_id)
+        env = resource_registry.resolve_environment(
+            session_id,
+            environment_id,
+            agent_spec,
+        )
+        fs = CallerProcessFilesystem(env)
+        result = await fs.delete(relative_path, recursive=recursive)
+        if filesystem_registry is not None and result.type == "file":
+            filesystem_registry.record_change(relative_path, "deleted", session_id)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "object": "session.environment.filesystem.delete_result",
+                "operation": result.operation,
+                "path": result.path,
+                "deleted": result.deleted,
+                "type": result.type,
+                "bytes_deleted": result.bytes_deleted,
+                "entries_deleted": result.entries_deleted,
+            },
+        )
+
+    async def _ensure_session_registered(session_id: str) -> None:
+        if session_id in _session_start_cache:
+            return
+        snapshot = await _session_snapshot(session_id)
+        _session_start_cache[session_id] = snapshot.created_at
+        # Only memoize a workspace the server actually returned; a failed
+        # fetch is re-resolved lazily by _session_workspace_value.
+        if snapshot.ok:
+            _session_workspace_cache[session_id] = snapshot.workspace
+
+    async def _resolve_session_spec_entry(session_id: str) -> _SpecEntry | None:
+        if session_id in _session_spec_cache:
+            return _session_spec_cache[session_id]
+        if spec_resolver is None:
+            _session_spec_cache[session_id] = None
+            return None
+        lock = _session_spec_locks.setdefault(session_id, asyncio.Lock())
+        generation = _session_cache_generation(session_id)
+        async with lock:
+            if session_id in _session_spec_cache:
+                return _session_spec_cache[session_id]
+            snapshot = await _session_snapshot(session_id)
+            if not snapshot.ok:
+                raise OmnigentError(
+                    f"session spec resolver: GET /v1/sessions/{session_id} "
+                    f"failed with HTTP {snapshot.status_code}",
+                    code=ErrorCode.INTERNAL_ERROR,
+                )
+            agent_id = snapshot.agent_id
+            if not agent_id:
+                raise OmnigentError(
+                    f"session spec resolver: session {session_id!r} has no agent_id",
+                    code=ErrorCode.NOT_FOUND,
+                )
+            spec_entry = await spec_resolver(agent_id, session_id)
+            if spec_entry is None:
+                raise OmnigentError(
+                    f"session spec resolver: agent {agent_id!r} for "
+                    f"session {session_id!r} was not found",
+                    code=ErrorCode.NOT_FOUND,
+                )
+            sub_agent_name = snapshot.sub_agent_name
+            # Root the child at its own bundle dir. Always wrapped, so an
+            # unresolvable workdir registers nothing rather than falling back
+            # to the parent's bundle root.
+            if sub_agent_name:
+                _session_sub_agent_names[session_id] = sub_agent_name
+                if _unwrap_resolved_spec(spec_entry) is not None:
+                    sub_entry = _native_runtime._resolve_sub_agent_spec_entry(
+                        spec_entry, sub_agent_name
+                    )
+                    if sub_entry is None:
+                        _warn_unresolved_sub_agent(session_id, sub_agent_name)
+                        _session_sub_agent_resolved[session_id] = False
+                    else:
+                        spec_entry = sub_entry
+                        _session_sub_agent_resolved[session_id] = True
+            if _session_cache_generation_is_current(session_id, generation):
+                _session_spec_cache[session_id] = spec_entry
+            return spec_entry
+
+    async def _resolve_session_agent_spec(session_id: str) -> AgentSpec | None:
+        entry = await _resolve_session_spec_entry(session_id)
+        return _unwrap_spec_entry(entry)
+
+    async def _resolve_session_agent_spec_or_none(session_id: str) -> AgentSpec | None:
+        """Resolve the session agent spec, tolerating resolution failure.
+
+        The cursor/opencode/kimi launch arms swallow ``OmnigentError`` and
+        continue without a spec; this is their spec resolver for
+        ``_launch_native_terminal``.
+        """
+        try:
+            return await _resolve_session_agent_spec(session_id)
+        except OmnigentError:
+            return None
+
+    async def _resolve_session_skills(session_id: str) -> list[SkillSpec]:
+        cached = _session_skills_cache.get(session_id)
+        if cached is not None:
+            expires_at, cached_skills = cached
+            if time.monotonic() < expires_at:
+                return cached_skills
+        entry = await _resolve_session_spec_entry(session_id)
+        spec = _unwrap_resolved_spec(entry) if entry is not None else None
+        if spec is None:
+            return []
+        workspace = await _session_workspace_value(session_id)
+        candidate_roots = [
+            Path(workspace).resolve()
+            if workspace is not None
+            else (runner_workspace.resolve() if runner_workspace is not None else None),
+            _resolved_spec_workdir(entry),
+        ]
+        roots: list[Path] = []
+        for candidate in candidate_roots:
+            if candidate is None:
+                continue
+            resolved = candidate.resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+        if not roots:
+            roots.append(Path.cwd())
+
+        def _discover() -> list[SkillSpec]:
+            merged: list[SkillSpec] = [s for s in spec.skills if s.user_invocable]
+            seen = {s.name for s in spec.skills}
+            seen_dirs = {s.skill_dir.resolve() for s in spec.skills if s.skill_dir is not None}
+            ctx = SkillSourceContext(
+                roots=tuple(roots),
+                home=Path.home(),
+                skills_filter=spec.skills_filter,
+                bundle_dir=_resolved_spec_workdir(entry),
+            )
+            harness = canonicalize_harness(spec.executor.harness_kind)
+            for hs in resolve_harness_skills(ctx, harness):
+                if hs.name in seen:
+                    continue
+                if hs.skill_dir is not None and hs.skill_dir.resolve() in seen_dirs:
+                    continue
+                seen.add(hs.name)
+                if hs.skill_dir is not None:
+                    seen_dirs.add(hs.skill_dir.resolve())
+                merged.append(hs)
+            return merged
+
+        skills = await asyncio.to_thread(_discover)
+        _session_skills_cache[session_id] = (
+            time.monotonic() + _SESSION_SKILLS_CACHE_TTL_SECONDS,
+            skills,
+        )
+        return skills
+
+    @app.get("/v1/sessions/{session_id}/skills")
+    async def get_session_skills(session_id: str) -> JSONResponse:
+        skills = await _resolve_session_skills(session_id)
+        return JSONResponse(
+            status_code=200,
+            content={"skills": [{"name": s.name, "description": s.description} for s in skills]},
+        )
+
+    @app.get("/v1/sessions/{session_id}/models")
+    async def get_session_models(session_id: str) -> JSONResponse:
+        spec = await _resolve_session_agent_spec(session_id)
+        if spec is None:
+            return JSONResponse(status_code=200, content={"workers": {}})
+        from omnigent.model_catalog import catalog_for_spec
+
+        try:
+            catalog = await asyncio.to_thread(catalog_for_spec, spec)
+        except Exception:
+            _logger.exception(
+                "get_session_models: catalog_for_spec failed for session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return JSONResponse(status_code=200, content={"workers": {}})
+        return JSONResponse(status_code=200, content={"workers": catalog})
+
+    @app.get("/v1/sessions/{session_id}/codex-model-options")
+    async def get_session_codex_model_options(session_id: str) -> JSONResponse:
+        harness = _session_harness_name(session_id)
+        if harness not in ("codex-native", "opencode-native"):
+            return JSONResponse(status_code=200, content={"models": []})
+        if harness == "opencode-native":
+            try:
+                models = await _opencode_native_model_options(session_id)
+                return JSONResponse(status_code=200, content={"models": models})
+            except _CodexNativeModelOptionsNotReady:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "opencode_native_model_options_failed",
+                        "detail": "OpenCode-native app-server is not ready yet.",
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001 - picker failures are retryable.
+                _logger.warning(
+                    "OpenCode-native model list failed for %s: %s",
+                    session_id,
+                    exc,
+                    extra={"session_id": session_id},
+                )
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "opencode_native_model_options_failed",
+                        "detail": _client_safe_error_detail(
+                            exc, context="opencode-native model options"
+                        ),
+                    },
+                )
+        try:
+            return JSONResponse(
+                status_code=200,
+                content={"models": await _codex_native_model_options(session_id)},
+            )
+        except _CodexNativeModelOptionsNotReady:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "codex_native_model_options_failed",
+                    "detail": "Codex-native model options are not ready yet.",
+                },
+            )
+        except Exception as exc:
+            _logger.warning(
+                "Codex-native model/list failed for session=%s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "codex_native_model_options_failed",
+                    "detail": _client_safe_error_detail(exc, context="codex-native model options"),
+                },
+            )
+
+    @app.get("/v1/sessions/{session_id}/kiro-model-options")
+    async def get_session_kiro_model_options(session_id: str) -> JSONResponse:
+        if _session_harness_name(session_id) != "kiro-native":
+            return JSONResponse(status_code=200, content={"models": []})
+        from omnigent.kiro_native import list_kiro_cli_model_options
+
+        try:
+            models = await asyncio.to_thread(list_kiro_cli_model_options)
+        except Exception as exc:
+            _logger.warning(
+                "Kiro-native model discovery failed for session=%s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "kiro_native_model_options_failed",
+                    "detail": _client_safe_error_detail(exc, context="kiro-native model options"),
+                },
+            )
+        return JSONResponse(status_code=200, content={"models": models})
+
+    @app.get("/v1/sessions/{session_id}/cursor-model-options")
+    async def get_session_cursor_model_options(session_id: str) -> JSONResponse:
+        if _session_harness_name(session_id) != "cursor-native":
+            return JSONResponse(status_code=200, content={"models": []})
+        from omnigent.cursor_native import list_cursor_cli_model_options
+
+        try:
+            models = await asyncio.to_thread(list_cursor_cli_model_options)
+        except Exception as exc:
+            _logger.warning(
+                "Cursor-native model discovery failed for session=%s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "cursor_native_model_options_failed",
+                    "detail": _client_safe_error_detail(
+                        exc, context="cursor-native model options"
+                    ),
+                },
+            )
+        _session_cursor_model_names[session_id] = {
+            str(option["id"]): str(option["displayName"])
+            for option in models
+            if option.get("id") and option.get("displayName")
+        }
+        return JSONResponse(status_code=200, content={"models": models})
+
+    # Claude's session listing IS the shared launch catalog: the same
+    # fingerprint-keyed store file the launch resolved against and the
+    # host's pre-launch picker serves — identical by construction, no
+    # separate composition. Cached per session for its lifetime (the launch
+    # config cannot change under it). A cold store pays one probe: a short
+    # inline wait answers a warm one, past that the endpoint answers 503
+    # (the server's fetch retries those) while the store's single-flight
+    # probe completes in the background.
+    _claude_model_options_rows: dict[str, list[dict[str, object]]] = {}
+
+    @app.get("/v1/sessions/{session_id}/claude-model-options")
+    async def get_session_claude_model_options(session_id: str) -> JSONResponse:
+        if _session_harness_name(session_id) != "claude-native":
+            return JSONResponse(status_code=200, content={"models": []})
+        cached = _claude_model_options_rows.get(session_id)
+        if cached is not None:
+            return JSONResponse(status_code=200, content={"models": cached})
+        try:
+            claude_config = await _resolve_session_claude_launch_config(session_id)
+        except click.ClickException as exc:
+            _logger.warning(
+                "Claude-native model options unavailable for session=%s: %s",
+                session_id,
+                exc.message,
+                extra={"session_id": session_id},
+            )
+            return JSONResponse(
+                status_code=424,
+                content={
+                    "error": "claude_native_model_options_config",
+                    "detail": exc.message,
+                },
+            )
+        except Exception as exc:
+            _logger.warning(
+                "Claude-native model discovery failed for session=%s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_model_options_failed",
+                    "detail": _client_safe_error_detail(
+                        exc,
+                        context="claude-native model options",
+                    ),
+                },
+            )
+        from omnigent.claude_native import claude_launch_catalog
+
+        rows: list[dict[str, object]] | None
+        try:
+            # The store's single-flight probe survives this wait expiring
+            # (ensure_catalog shields it), so a 503 here is genuinely
+            # "pending", not "restarted".
+            async with asyncio.timeout(_CLAUDE_MODEL_OPTIONS_INLINE_WAIT_S):
+                rows = await claude_launch_catalog(claude_config)
+        except TimeoutError:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_model_options_pending",
+                    "detail": "the harness model probe is still resolving",
+                },
+            )
+        if not rows:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_model_options_failed",
+                    "detail": "the harness model probe failed; retrying",
+                },
+            )
+        _claude_model_options_rows[session_id] = rows
+        return JSONResponse(status_code=200, content={"models": rows})
+
+    @app.get("/v1/sessions/{session_id}/model-options")
+    async def get_session_model_options(session_id: str) -> JSONResponse:
+        """One route for every harness family's session model listing.
+
+        The runner derives the harness from the session — the four
+        harness-named routes above/below remain as compatibility aliases
+        for older servers (deprecated; remove in 0.11.0).
+        """
+        harness = _session_harness_name(session_id)
+        if harness == "claude-native":
+            return await get_session_claude_model_options(session_id)
+        if harness in ("codex-native", "opencode-native"):
+            return await get_session_codex_model_options(session_id)
+        if harness == "cursor-native":
+            return await get_session_cursor_model_options(session_id)
+        if harness == "kiro-native":
+            return await get_session_kiro_model_options(session_id)
+        return JSONResponse(status_code=200, content={"models": []})
+
+    @app.post("/v1/sessions/{session_id}/skills/resolve")
+    async def resolve_session_skill(session_id: str, request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_request", "detail": "Request body must be JSON."},
+            )
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_request",
+                    "detail": "Request body must be a JSON object.",
+                },
+            )
+        name = body.get("name")
+        arguments = body.get("arguments", "")
+        if not isinstance(name, str) or not name:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_request", "detail": "'name' is required."},
+            )
+        if not isinstance(arguments, str):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_request", "detail": "'arguments' must be a string."},
+            )
+        skills = await _resolve_session_skills(session_id)
+        skill = find_skill_by_name(skills, name)
+        if skill is None:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "skill_not_found",
+                    "detail": (f"Skill {name!r} not found for session {session_id!r}."),
+                    "available": sorted(s.name for s in skills),
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={"meta_text": format_skill_meta_text(skill, arguments)},
+        )
+
+    async def _fs_list_or_read(
+        session_id: str,
+        environment_id: str,
+        path: str,
+        *,
+        limit: int = 20,
+        after: str | None = None,
+        before: str | None = None,
+        order: str = "desc",
+    ) -> JSONResponse:
+        from omnigent.runner.environment_filesystem import (
+            CallerProcessFilesystem,
+        )
+
+        await _ensure_session_registered(session_id)
+        agent_spec = await _resolve_session_agent_spec(session_id)
+        env = resource_registry.resolve_environment(
+            session_id,
+            environment_id,
+            agent_spec,
+        )
+
+        fs = CallerProcessFilesystem(env)
+        resolved = fs._resolve(path)
+
+        if resolved.is_dir():
+            page = await fs.list_dir(
+                path,
+                limit=limit,
+                after=after,
+                before=before,
+                order=order,
+            )
+            data = [_fs_entry_to_dict(e) for e in page.data]
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "object": "list",
+                    # Absolute base the entry paths are relative to. Callers
+                    # that only ever browse the workspace can keep ignoring it.
+                    "base": str(resolved),
+                    "data": data,
+                    "first_id": page.first_id,
+                    "last_id": page.last_id,
+                    "has_more": page.has_more,
+                },
+            )
+
+        content = await fs.read(path)
+        content_type_guess, _ = mimetypes.guess_type(path)
+        payload: dict[str, object] = {
+            "object": "session.environment.filesystem.file_content",
+            "path": content.path,
+            "content_type": content_type_guess,
+            "bytes": content.bytes,
+            "truncated": content.truncated,
+        }
+        if content.encoding:
+            payload["encoding"] = content.encoding
+            payload["content"] = content.data.decode(content.encoding)
+        else:
+            import base64
+
+            payload["encoding"] = "base64"
+            payload["content"] = base64.b64encode(content.data).decode()
+        return JSONResponse(status_code=200, content=payload)
+
+    def _fs_entry_to_dict(entry: FilesystemEntry) -> dict[str, object]:
+        return {
+            "id": entry.id,
+            "object": "session.environment.filesystem.entry",
+            "name": entry.name,
+            "path": entry.path,
+            "type": entry.type,
+            "bytes": entry.bytes,
+            "modified_at": entry.modified_at,
+        }
+
+    @app.post("/v1/sessions/{session_id}/resources/environments/{environment_id}/shell")
+    async def run_environment_shell(
+        session_id: str,
+        environment_id: str,
+        request: Request,
+    ) -> JSONResponse:
+        from omnigent.runner.environment_filesystem import (
+            _run_os_env_async,
+        )
+
+        agent_spec = await _require_os_env(session_id)
+        env = resource_registry.resolve_environment(
+            session_id,
+            environment_id,
+            agent_spec,
+        )
+        body = await request.json()
+        command = body.get("command")
+        if not command or not isinstance(command, str):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "code": "invalid_input",
+                        "message": "'command' is required",
+                    }
+                },
+            )
+        timeout = body.get("timeout")
+        if timeout is not None and not isinstance(timeout, int):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "code": "invalid_input",
+                        "message": "'timeout' must be an integer",
+                    }
+                },
+            )
+        result = await _run_os_env_async(
+            env.shell,
+            command,
+            timeout,
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "object": "session.environment.shell_result",
+                "stdout": result["stdout"],
+                "stderr": result["stderr"],
+                "exit_code": result["exit_code"],
+                "timed_out": result["timed_out"],
+                "cwd": result.get("cwd"),
+            },
+        )
+
+    @app.get("/v1/sessions/{session_id}/resources/{resource_id}")
+    async def get_session_resource(
+        session_id: str,
+        resource_id: str,
+    ) -> JSONResponse:
+        resource = resource_registry.get_resource(
+            session_id,
+            resource_id,
+        )
+        if resource is None:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": {
+                        "code": "not_found",
+                        "message": (f"Resource {resource_id!r} not found"),
+                    }
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content=session_resource_view_to_dict(resource),
+        )
+
+    def _clear_session_agent_caches(session_id: str, agent_id: str | None = None) -> None:
+        _session_spec_cache.pop(session_id, None)
+        _session_agent_ids.pop(session_id, None)
+        _session_harness_overrides.pop(session_id, None)
+        # Bump so any in-flight fill discards its write rather than reinstating it.
+        _session_cache_generations[session_id] = _session_cache_generations.get(session_id, 0) + 1
+        _session_snapshot_cache.pop(session_id, None)
+        _session_skills_cache.pop(session_id, None)
+        _session_cursor_model_names.pop(session_id, None)
+        _drop_session_claude_launch_config(session_id)
+        _session_tool_schemas.pop(session_id, None)
+        _session_tool_spec_entries.pop(session_id, None)
+        _session_mcp_spec_hash.pop(session_id, None)
+        _session_mcp_tool_names.pop(session_id, None)
+        _session_autonomous_lifecycles.pop(session_id, None)
+        _session_native_verification.pop(session_id, None)
+        _session_pending_client_mutations.pop(session_id, None)
+        _session_lifecycle_echo_suppressions.pop(session_id, None)
+        _instruction_delivery_warned.pop(session_id, None)
+        _session_sub_agent_resolved.pop(session_id, None)
+        if agent_id:
+            _spec_cache.pop(agent_id, None)
+
+    async def _invalidate_session_agent_state(session_id: str, new_agent_id: str | None) -> None:
+        """Clear all agent-derived caches and release the harness subprocess.
+
+        Both dispatch paths (background ``_run_turn_bg_setup_and_stream`` and
+        direct-stream ``_stream_message_to_harness``) call this shared routine
+        on an in-conversation agent switch, so the eviction scope cannot
+        diverge between the two paths.
+        """
+        _clear_session_agent_caches(session_id, new_agent_id)
+        if process_manager is not None:
+            await process_manager.release(session_id)
+
+    @app.delete("/v1/sessions/{session_id}/resources")
+    async def cleanup_session_resources(
+        session_id: str,
+    ) -> JSONResponse:
+        _codex_terminal_ensure_locks.pop(session_id, None)
+        _claude_terminal_ensure_locks.pop(session_id, None)
+        _pi_terminal_ensure_locks.pop(session_id, None)
+        _cursor_terminal_ensure_locks.pop(session_id, None)
+        _kiro_terminal_ensure_locks.pop(session_id, None)
+        _antigravity_terminal_ensure_locks.pop(session_id, None)
+        _goose_terminal_ensure_locks.pop(session_id, None)
+        _qwen_terminal_ensure_locks.pop(session_id, None)
+        _kimi_terminal_ensure_locks.pop(session_id, None)
+        _hermes_terminal_ensure_locks.pop(session_id, None)
+        _repl_terminal_ensure_locks.pop(session_id, None)
+        await resource_registry.cleanup_session(session_id)
+        await _delete_native_bridge_dirs(
+            server_client=server_client,
+            session_id=session_id,
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "session_id": session_id,
+                "object": "session.resources.cleaned",
+                "cleaned": True,
+            },
+        )
+
+    @app.post("/v1/sessions/{session_id}/reset-state")
+    async def reset_session_state(session_id: str) -> JSONResponse:
+        _codex_terminal_ensure_locks.pop(session_id, None)
+        _claude_terminal_ensure_locks.pop(session_id, None)
+        _pi_terminal_ensure_locks.pop(session_id, None)
+        _cursor_terminal_ensure_locks.pop(session_id, None)
+        _kiro_terminal_ensure_locks.pop(session_id, None)
+        _antigravity_terminal_ensure_locks.pop(session_id, None)
+        _goose_terminal_ensure_locks.pop(session_id, None)
+        _qwen_terminal_ensure_locks.pop(session_id, None)
+        _kimi_terminal_ensure_locks.pop(session_id, None)
+        _hermes_terminal_ensure_locks.pop(session_id, None)
+        _repl_terminal_ensure_locks.pop(session_id, None)
+        await _teardown_session_terminals(session_id)
+        await resource_registry.cleanup_session(session_id)
+        _clear_session_agent_caches(session_id, _session_agent_ids.get(session_id))
+        return JSONResponse(
+            status_code=200,
+            content={
+                "session_id": session_id,
+                "object": "session.state_reset",
+                "reset": True,
+            },
+        )
+
+    @app.post("/v1/sessions/{session_id}/agent-cache/reset")
+    async def reset_session_agent_cache(session_id: str, request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        agent_id = body.get("agent_id") if isinstance(body, dict) else None
+        if not isinstance(agent_id, str) or not agent_id:
+            agent_id = _session_agent_ids.get(session_id)
+        if not agent_id:
+            with contextlib.suppress(OmnigentError, httpx.HTTPError, RuntimeError):
+                snapshot = await _session_snapshot(session_id)
+                if snapshot.ok and snapshot.agent_id:
+                    agent_id = snapshot.agent_id
+
+        _clear_session_agent_caches(session_id, agent_id)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "session_id": session_id,
+                "agent_id": agent_id,
+                "object": "session.agent_cache_reset",
+                "reset": True,
+            },
+        )
+
+    @app.post("/v1/sessions/{session_id}/mcp/execute")
+    async def mcp_execute(session_id: str, request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"code": -32700, "message": "Parse error: invalid JSON"}},
+            )
+        method: str = body.get("method") or ""
+        params: _JsonObject = body.get("params") or {}
+
+        if method == "tools/list":
+            if mcp_manager is None:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": {
+                            "code": -32000,
+                            "message": "Runner MCP manager not configured",
+                        }
+                    },
+                )
+            spec_entry = _session_spec_cache.get(session_id)
+            spec = _unwrap_resolved_spec(spec_entry)
+            if spec is None and spec_resolver is not None:
+                spec = await _resolve_session_agent_spec_or_none(session_id)
+            if spec is None:
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "error": {
+                            "code": -32000,
+                            "message": f"No spec available for session {session_id!r}",
+                        }
+                    },
+                )
+            try:
+                result = await mcp_manager.schemas_for(spec)
+            except Exception as exc:  # noqa: BLE001
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "error": {
+                            "code": -32000,
+                            "message": _client_safe_error_detail(exc, context="MCP tool dispatch"),
+                        }
+                    },
+                )
+            return JSONResponse(
+                content={
+                    "result": {
+                        "schemas": result.schemas,
+                        "tool_names": list(result.tool_names),
+                        "failures": result.failures,
+                    }
+                }
+            )
+
+        if method == "tools/call":
+            import json as _json
+
+            from omnigent.runner.tool_dispatch import execute_tool
+
+            tool_name = cast(str, params.get("name") or "")
+            arguments = cast(_JsonObject, params.get("arguments") or {})
+            input_responses = cast(_JsonObject | None, params.get("inputResponses"))
+            request_state = cast(str | None, params.get("requestState"))
+            if not tool_name:
+                return JSONResponse(
+                    status_code=200,
+                    content={"error": {"code": -32000, "message": "Missing tool name"}},
+                )
+
+            if "__" in tool_name:
+                if mcp_manager is None:
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": {
+                                "code": -32000,
+                                "message": "Runner MCP manager not configured",
+                            }
+                        },
+                    )
+                spec_entry = _session_spec_cache.get(session_id)
+                spec = _unwrap_resolved_spec(spec_entry)
+                if spec is None and spec_resolver is not None:
+                    spec = await _resolve_session_agent_spec_or_none(session_id)
+                if spec is None:
+                    return JSONResponse(
+                        status_code=200,
+                        content={
+                            "error": {
+                                "code": -32000,
+                                "message": f"No spec available for session {session_id!r}",
+                            }
+                        },
+                    )
+                from omnigent.tools.mcp import McpElicitationRequired
+
+                try:
+                    if input_responses is not None:
+                        route = mcp_manager._resolve_tool_route(spec, tool_name)
+                        if route is None:
+                            raise RuntimeError(
+                                f"runner has no live MCP serving tool {tool_name!r}"
+                            )
+                        owning, bare_tool = route
+                        if owning.connection is None:
+                            raise RuntimeError(
+                                f"runner has no live MCP serving tool {tool_name!r}"
+                            )
+                        output = await owning.connection.call_tool_with_elicitation(
+                            bare_tool,
+                            arguments,
+                            input_responses=input_responses,
+                            request_state=request_state,
+                        )
+                    else:
+                        output = await mcp_manager.call_tool(
+                            spec,
+                            tool_name,
+                            arguments,
+                            session_id=session_id,
+                        )
+                except McpElicitationRequired as elicit:
+                    return JSONResponse(
+                        content={
+                            "result": {
+                                "input_required": {
+                                    "inputRequests": elicit.input_requests,
+                                    "requestState": elicit.request_state,
+                                },
+                            },
+                        },
+                    )
+                except Exception as exc:
+                    _logger.exception(
+                        "MCP tool dispatch failed for %s",
+                        tool_name,
+                        extra={"session_id": session_id},
+                    )
+                    return JSONResponse(
+                        status_code=200,
+                        content={
+                            "error": {
+                                "code": -32000,
+                                "message": _client_safe_error_detail(
+                                    exc, context="MCP tool dispatch"
+                                ),
+                            }
+                        },
+                    )
+            else:
+                spec_entry = _session_spec_cache.get(session_id)
+                spec_workdir = _resolved_workdir_for_spec(spec_entry, runner_workspace)
+                spec = _unwrap_resolved_spec(spec_entry)
+                if spec is None and spec_resolver is not None:
+                    try:
+                        resolved_entry = await _resolve_session_spec_entry(session_id)
+                        spec_workdir = _resolved_workdir_for_spec(resolved_entry, runner_workspace)
+                        spec = _unwrap_resolved_spec(resolved_entry)
+                    except (OmnigentError, httpx.HTTPError, RuntimeError):
+                        pass
+                _agent_id_local = _session_agent_ids.get(session_id)
+                dispatch_workspace = (
+                    # A resolved entry with no bundle dir gets no workspace at
+                    # all: widening that to the runner workspace would hand a
+                    # sub-agent the tool tree its own bundle does not contain.
+                    spec_workdir
+                    if _is_spec_local_native_python_tool(spec, tool_name)
+                    else runner_workspace
+                )
+                try:
+                    await _ensure_child_workspace_binding(session_id)
+                    output = await execute_tool(
+                        tool_name=tool_name,
+                        arguments=_json.dumps(arguments),
+                        server_client=server_client,
+                        terminal_registry=terminal_registry,
+                        resource_registry=resource_registry,
+                        agent_spec=spec,
+                        specialization_spec_resolver=_resolve_session_agent_spec,
+                        conversation_id=session_id,
+                        task_id=session_id,
+                        agent_id=_agent_id_local,
+                        agent_name=getattr(spec, "name", None),
+                        runner_workspace=dispatch_workspace,
+                        mcp_manager=None,
+                        session_inbox=_session_inboxes.get(session_id),
+                        session_async_tasks=_session_async_tasks.get(session_id),
+                        harness_client=None,
+                        publish_event=_publish_event,
+                        filesystem_registry=filesystem_registry,
+                    )
+                except Exception as exc:
+                    _logger.exception(
+                        "MCP tool dispatch failed for %s",
+                        tool_name,
+                        extra={"session_id": session_id},
+                    )
+                    return JSONResponse(
+                        status_code=200,
+                        content={
+                            "error": {
+                                "code": -32000,
+                                "message": _client_safe_error_detail(
+                                    exc, context="MCP tool dispatch"
+                                ),
+                            }
+                        },
+                    )
+            return JSONResponse(content={"result": {"output": output}})
+
+        return JSONResponse(
+            status_code=200,
+            content={"error": {"code": -32601, "message": f"Method not found: {method!r}"}},
+        )
+
+    def _resolve_summarize_connection(
+        session_id: str,
+        model: str,
+    ) -> dict[str, str] | None:
+        from omnigent.spec.types import ApiKeyAuth, DatabricksAuth, ProviderAuth
+
+        spec_entry = _session_spec_cache.get(session_id)
+        if spec_entry is None:
+            return None
+        spec = spec_entry.spec if hasattr(spec_entry, "spec") else spec_entry
+        if spec is None:
+            return None
+
+        auth = getattr(spec.executor, "auth", None)
+
+        if isinstance(auth, ProviderAuth):
+            return _resolve_provider_connection(auth.name, model)
+
+        if isinstance(auth, DatabricksAuth):
+            return _resolve_databricks_connection(auth.profile, session_id)
+
+        if isinstance(auth, ApiKeyAuth):
+            conn: dict[str, str] = {"api_key": auth.api_key}
+            if auth.base_url:
+                conn["base_url"] = auth.base_url
+            return conn
+
+        _spec_has_legacy_profile = bool(
+            spec.executor.profile or (spec.executor.config or {}).get("profile")
+        )
+        if auth is None and not _spec_has_legacy_profile:
+            from omnigent.runtime.workflow import _load_global_auth
+
+            global_auth = _load_global_auth()
+            if isinstance(global_auth, DatabricksAuth):
+                return _resolve_databricks_connection(global_auth.profile, session_id)
+            if isinstance(global_auth, ApiKeyAuth):
+                conn = {"api_key": global_auth.api_key}
+                if global_auth.base_url:
+                    conn["base_url"] = global_auth.base_url
+                return conn
+
+        if model.startswith(("databricks/", "databricks-")):
+            _db_profile = (
+                spec.executor.profile or (spec.executor.config or {}).get("profile") or "DEFAULT"
+            )
+            return _resolve_databricks_connection(_db_profile, session_id)
+
+        return None
+
+    def _resolve_provider_connection(
+        provider_name: str,
+        model: str = "",
+    ) -> dict[str, str] | None:
+        try:
+            from omnigent.onboarding.detected import effective_config_with_detected
+            from omnigent.onboarding.provider_config import (
+                load_config,
+                load_providers,
+            )
+
+            config = load_config()
+            providers = load_providers(effective_config_with_detected(config))
+            entry = providers.get(provider_name)
+            if entry is None:
+                return None
+            if entry.kind == "databricks" and entry.profile:
+                return _resolve_databricks_connection(entry.profile, provider_name)
+            _is_anthropic = model.startswith(("anthropic/", "claude"))
+            _preferred = "anthropic" if _is_anthropic else "openai"
+            _fallback = "openai" if _is_anthropic else "anthropic"
+            family = entry.family(_preferred) or entry.family(_fallback)
+            if family is None:
+                return None
+            conn: dict[str, str] = {}
+            if family.api_key:
+                conn["api_key"] = family.api_key
+            if family.base_url:
+                conn["base_url"] = family.base_url
+            return conn or None
+        except Exception:
+            _logger.warning(
+                "/v1/summarize: failed to resolve provider %r",
+                provider_name,
+                exc_info=True,
+                extra={"session_id": runner_primary_session_id()},
+            )
+            return None
+
+    def _resolve_databricks_connection(
+        profile: str,
+        context: str,
+    ) -> dict[str, str] | None:
+        from omnigent.runtime.credentials.databricks import (
+            resolve_databricks_workspace,
+        )
+
+        try:
+            creds = resolve_databricks_workspace(profile)
+        except OSError:
+            _logger.warning(
+                "/v1/summarize: failed to resolve Databricks profile %r (context=%s)",
+                profile,
+                context,
+                exc_info=True,
+                extra={"session_id": runner_primary_session_id()},
+            )
+            return None
+        return {
+            "base_url": creds.host.rstrip("/") + "/serving-endpoints",
+            "api_key": creds.token,
+        }
+
+    @app.post("/v1/summarize")
+    async def summarize(request: Request) -> JSONResponse:
+        body = await request.json()
+        messages = body.get("messages")
+        model = body.get("model")
+        if not isinstance(messages, list) or not model:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "code": "invalid_input",
+                        "message": "'messages' (list) and 'model' (str) are required",
+                    }
+                },
+            )
+        connection: dict[str, str] | None = body.get("connection") or None
+        if connection is None:
+            session_id: str | None = body.get("session_id")
+            if session_id is not None:
+                connection = _resolve_summarize_connection(
+                    session_id,
+                    model,
+                )
+        llm_client = _get_runner_llm_client()
+        resp = await llm_client.responses.create(
+            model=model,
+            input=build_summarization_input(messages),
+            instructions=build_summarization_prompt(messages),
+            tools=[],
+            connection_params=connection,
+        )
+        summary_text = extract_summary_text(resp)
+        import tiktoken
+
+        bare = model.split("/", 1)[-1] if "/" in model else model
+        try:
+            enc = tiktoken.encoding_for_model(bare)
+        except KeyError:
+            enc = tiktoken.get_encoding("cl100k_base")
+        token_count = len(enc.encode(summary_text))
+        return JSONResponse(content={"text": summary_text, "token_count": token_count})
+
+    @app.post("/v1/elicitations/{elicitation_id}")
+    async def elicitation(elicitation_id: str, request: Request) -> Response:
+        if process_manager is None:
+            return JSONResponse(
+                status_code=501,
+                content={"error": "not_implemented", "detail": "Runner not configured"},
+            )
+        body = await request.json()
+        response_id = body.get("response_id")
+        if not response_id:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_request",
+                    "detail": "response_id required in elicitation body",
+                },
+            )
+        conv_id = await _resolve_conversation_id(response_id)
+        if conv_id is None:
+            return JSONResponse(
+                status_code=404,
+                content={"error": "not_found", "detail": f"Cannot resolve response {response_id}"},
+            )
+        try:
+            client = await process_manager.get_client(conv_id, "any")
+        except NoLiveHarnessError:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "no_live_harness",
+                    "detail": "no harness subprocess is running for this conversation",
+                },
+            )
+        try:
+            event_body = {
+                "type": "approval",
+                "elicitation_id": elicitation_id,
+                "action": body.get("action"),
+            }
+            if body.get("content") is not None:
+                event_body["content"] = body["content"]
+            resp = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json=event_body,
+                timeout=30.0,
+            )
+            return _forward_harness_response(resp)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": "elicitation_failed",
+                    "detail": _client_safe_error_detail(exc, context="elicitation forward"),
+                },
+            )
+
+    async def _catch_up_scan() -> None:
+        # The tunnel just reconnected, which usually means the SERVER restarted
+        # (deploy, crash, replica failover) and lost its in-memory session-status
+        # cache. This runner did not restart, so every status source still
+        # believes its last edge was delivered and nothing re-asserts — a
+        # native session mid-turn during the restart would sit on a stale
+        # ``idle`` for the rest of the turn. Re-arm them before the item scan
+        # below (which skips native harnesses entirely).
+        if resource_registry is not None:
+            try:
+                resource_registry.resync_session_statuses()
+            except Exception:
+                _logger.warning(
+                    "Session status resync failed after reconnect",
+                    exc_info=True,
+                    extra={"session_id": runner_primary_session_id()},
+                )
+        # A server outage at child-completion time fails the wake POST past its
+        # bounded retries; the server is reachable again now, so re-deliver
+        # those stranded wakes or the parent never learns its child finished.
+        _retry_stranded_wakes()
+        # A provider-limit wait is runner-side state the server's status cache
+        # lost with the restart; re-assert it so the session is not shown idle
+        # while this process is still going to resume it.
+        for session_id, held_error in list(_limit_waits_in_flight.items()):
+            _publish_turn_status(session_id, "waiting", error=held_error)
+        for session_id in list(_session_histories):
+            if _is_native_harness(session_id):
+                continue
+            try:
+                after_id = _last_server_item_id.get(session_id)
+                all_new: list[_JsonObject] = []
+                while True:
+                    params: dict[str, str] = {
+                        "limit": "100",
+                        "order": "asc",
+                    }
+                    if after_id:
+                        params["after"] = after_id
+                    resp = await server_client.get(
+                        f"/v1/sessions/{session_id}/items",
+                        params=params,
+                        timeout=10.0,
+                    )
+                    if resp.status_code != 200:
+                        break
+                    page = resp.json()
+                    page_items = page.get("data", [])
+                    if not page_items:
+                        break
+                    all_new.extend(page_items)
+                    last_id = page_items[-1].get("id")
+                    if last_id:
+                        after_id = last_id
+                        _last_server_item_id[session_id] = last_id
+                    if not page.get("has_more", False):
+                        break
+                if not all_new:
+                    continue
+                new_items = _convert_raw_items_to_input(all_new)
+                _session_histories.setdefault(session_id, []).extend(
+                    new_items,
+                )
+                if (
+                    session_id not in _active_turns
+                    and new_items
+                    and new_items[-1].get("role") == "user"
+                ):
+                    _begin_turn_slot(session_id)
+                    _publish_turn_status(session_id, "running")
+                    agent_id = _session_agent_ids.get(session_id)
+                    msg_body: _JsonObject = {
+                        "agent_id": agent_id,
+                        "model": agent_id or "",
+                    }
+                    _turn_task = asyncio.create_task(
+                        _run_turn_bg(msg_body, session_id),
+                        name=f"turn-catchup-{session_id}",
+                    )
+                    _active_turns[session_id] = _turn_task
+                    _turn_task.add_done_callback(
+                        _background_tasks.discard,
+                    )
+                    _background_tasks.add(_turn_task)
+            except (httpx.HTTPError, RuntimeError):
+                _logger.warning(
+                    "Catch-up scan failed for %s",
+                    session_id,
+                    exc_info=True,
+                )
+
+    app.state.catch_up_scan = _catch_up_scan
+
+    _pane_reaper_registry = getattr(resource_registry, "terminal_registry", None)
+    if (
+        resource_registry is not None
+        and _pane_reaper_registry is not None
+        and hasattr(_pane_reaper_registry, "native_panes")
+    ):
+        from omnigent.native_cost_popup import _list_tmux_clients, _tmux_window_activity_at
+        from omnigent.runner.tool_dispatch import _publish_terminal_deleted_event
+        from omnigent.terminals.pane_reaper import (
+            PANE_OUTPUT_BUSY_WINDOW_S,
+            NativePaneReaper,
+            PaneRef,
+        )
+
+        def _native_panes_for_reaper() -> list[PaneRef]:
+            panes: list[PaneRef] = []
+            for conv_id, name, socket_path in _pane_reaper_registry.native_panes():
+                terminal_id = terminal_resource_id(name, "main")
+                if is_native_harness(
+                    resource_registry.terminal_resource_role(conv_id, terminal_id)
+                ):
+                    panes.append(PaneRef(conv_id, terminal_id, name, socket_path))
+            return panes
+
+        async def _native_pane_is_busy(pane: PaneRef) -> bool:
+            conv_id = pane.conversation_id
+            if conv_id in _active_turns or (
+                process_manager is not None and process_manager.has_active_turn(conv_id)
+            ):
+                return True
+            if _native_pane_status.get(conv_id) == "running":
+                return True
+            clients = await asyncio.to_thread(_list_tmux_clients, str(pane.socket_path), "main")
+            if clients:
+                return True
+            # Primary evidence: tmux stamps window_activity on every byte the
+            # pane emits, so a producing terminal stays busy even when the
+            # status pipeline above has silently stalled (a stalled forwarder
+            # once froze the busy signal and got a live session reaped).
+            activity_at = await asyncio.to_thread(
+                _tmux_window_activity_at, str(pane.socket_path), "main"
+            )
+            return (
+                activity_at is not None and time.time() - activity_at < PANE_OUTPUT_BUSY_WINDOW_S
+            )
+
+        async def _reap_native_pane(pane: PaneRef) -> None:
+            try:
+                await resource_registry.close_terminal(pane.conversation_id, pane.terminal_id)
+            finally:
+                # Closing the codex TUI pane leaves its per-session app-server
+                # (and forwarder) running — no-op for other harnesses. Tear it
+                # down in ``finally`` so an idle-reaped codex session can't orphan
+                # a ``codex app-server`` for the runner's lifetime even when the
+                # pane close above partially fails (the very leak this guards).
+                await _native_runtime.teardown_codex_native_app_server(pane.conversation_id)
+                _publish_terminal_deleted_event(
+                    conversation_id=pane.conversation_id,
+                    terminal_name=pane.terminal_name,
+                    session_key="main",
+                    publish_event=_publish_event,
+                )
+
+        app.state.native_pane_reaper = NativePaneReaper(
+            list_native_panes=_native_panes_for_reaper,
+            is_busy=_native_pane_is_busy,
+            reap=_reap_native_pane,
+        )
+    else:
+        app.state.native_pane_reaper = None
+
+    return app
+
+
+def create_runner_app_from_env() -> FastAPI:
+    """Lightweight uvicorn ``--factory`` entry point for transport subprocesses.
+
+    Reads ``RUNNER_SERVER_URL`` from the environment and constructs a
+    minimal :class:`httpx.AsyncClient` for the Omnigent server, then delegates
+    to :func:`create_runner_app` with no :class:`HarnessProcessManager`,
+    no spec resolver, and no terminal registry.
+
+    Used as the default ``app_factory_path`` for
+    :class:`~omnigent.runner.transports.tcp.RunnerTCPSubprocess` and
+    :class:`~omnigent.runner.transports.uds.RunnerSubprocess`.  It is
+    intentionally lighter than :func:`omnigent.runner._entry.create_app`
+    so transport smoke tests start quickly without spawning harness pools
+    or sweeping orphan directories.
+
+    :returns: A :class:`FastAPI` runner app backed by an httpx client
+        pointed at ``RUNNER_SERVER_URL``.
+    :raises RuntimeError: If ``RUNNER_SERVER_URL`` is not set in the
+        environment.
+    """
+    import os
+
+    import httpx
+
+    server_url = os.environ.get("RUNNER_SERVER_URL", "").strip()
+    if not server_url:
+        raise RuntimeError("RUNNER_SERVER_URL is required for the runner subprocess factory")
+    from omnigent_client._http import is_loopback_url
+
+    server_client = httpx.AsyncClient(
+        base_url=server_url,
+        timeout=httpx.Timeout(5.0, read=None),
+        # A proxy cannot reach a loopback server, so local targets bypass it.
+        trust_env=not is_loopback_url(server_url),
+    )
+    return create_runner_app(server_client=server_client)
+
+
+async def _resolve_harness_config(
+    *,
+    agent_id: str | None,
+    spec_resolver: SpecResolver | None,
+    session_id: str | None = None,
+    model_override: str | None = None,
+    harness_override: str | None = None,
+    sub_agent_name: str | None = None,
+    cwd: Path | None = None,
+) -> tuple[str, dict[str, str] | None]:
+    """Resolve harness type + spawn-env from the agent spec.
+
+    :param agent_id: Agent id to resolve the spec for.
+    :param spec_resolver: Resolver that returns the spec for *agent_id*.
+    :param session_id: Session/conversation id, threaded to the resolver.
+    :param model_override: Per-session ``/model`` override, applied to the
+        spawn-env model so it takes effect on the SDK harnesses.
+    :param harness_override: Per-session brain-harness override (validated
+        at session create, forwarded by the server in the message body),
+        e.g. ``"pi"``. Replaces the spec's ``executor.config.harness``.
+    :param sub_agent_name: For a sub-agent session, the dispatched
+        sub-agent's name (e.g. ``"claude_code"``). The bound *agent_id*
+        resolves to the PARENT spec, so without this swap a child's turn
+        resolves the parent's harness (``claude-sdk``) and the process
+        manager respawns — tearing down the child's live ``claude-native``
+        terminal ("Bridge closed: terminal resource not found"). When set,
+        the parent entry is swapped for the child's — spec AND bundle dir —
+        via :func:`_resolve_sub_agent_spec_entry` before harness derivation,
+        so the spawn-env advertises the child's bundle rather than the
+        parent's. ``None`` for top-level sessions.
+    :param cwd: Runtime working directory for harnesses that need it.
+    :returns: ``(harness, spawn_env)`` derived from the resolved spec.
+    :raises RuntimeError: When a spec_resolver is configured but the spec
+        cannot be resolved. Callers catch this to surface a clean error
+        rather than spawning an invalid harness subprocess.
+    """
+    if agent_id and spec_resolver:
+        spec_entry = await spec_resolver(agent_id, session_id)
+        spec = _unwrap_resolved_spec(spec_entry)
+        workdir = _resolved_spec_workdir(spec_entry)
+        if spec is not None:
+            # Swap to the sub-agent's own spec so its harness (not the
+            # parent's) drives the turn. Mirrors the POST /v1/sessions and
+            # _run_turn_bg swaps; applied here so the harness-HTTP path is
+            # sub-agent-aware too, even after a reconnect drops the
+            # in-memory _session_sub_agent_names map.
+            # The child's bundle dir comes from the same resolution, so the
+            # spawn-env below advertises the child's bundle — not the
+            # parent's, whose skills and tools the child has no claim to.
+            if sub_agent_name:
+                sub_entry = _native_runtime._resolve_sub_agent_spec_entry(
+                    spec_entry, sub_agent_name
+                )
+                if sub_entry is None:
+                    _warn_unresolved_sub_agent(session_id, sub_agent_name)
+                else:
+                    spec = _unwrap_resolved_spec(sub_entry)
+                    workdir = _resolved_spec_workdir(sub_entry)
+            harness = harness_override or spec.executor.config.get("harness") or spec.executor.type
+            harness = canonicalize_harness(harness) or harness
+            spawn_env = _build_spawn_env_from_spec(
+                spec,
+                harness,
+                cwd=cwd,
+                workdir=workdir,
+                model_override=model_override,
+                session_id=session_id,
+            )
+            return harness, spawn_env
+
+    if spec_resolver is not None:
+        # spec_resolver is configured but either agent_id was not provided or
+        # the resolver returned no spec. Fail loud rather than silently falling
+        # through to the test-only harness and spawning a broken subprocess.
+        if not agent_id:
+            raise RuntimeError(
+                "Cannot select a harness: agent_id is missing and a spec_resolver "
+                "is configured. Ensure agent_id is forwarded in the turn body."
+            )
+        raise RuntimeError(
+            f"No agent spec found for agent_id={agent_id!r}; cannot select a harness."
+        )
+
+    # Fallback for tests that register a custom harness in _HARNESS_MODULES
+    # (spec_resolver is None in the test runner).
+    return "runner-test-default", None
+
+
+# The per-harness env var that carries the model into the spawn-env (SDK /
+# in-process) harnesses. Used to apply a per-session ``/model`` override at
+# highest precedence — see :func:`_build_spawn_env_from_spec`.
+_HARNESS_MODEL_ENV_KEY: dict[str, str] = {
+    "claude-sdk": "HARNESS_CLAUDE_SDK_MODEL",
+    "codex": "HARNESS_CODEX_MODEL",
+    "pi": "HARNESS_PI_MODEL",
+    "openai-agents": "HARNESS_OPENAI_AGENTS_MODEL",
+    "cursor": "HARNESS_CURSOR_MODEL",
+    # cursor-native is intentionally omitted here (and from
+    # model_override._SDK_MODEL_OVERRIDE_HARNESSES): like the other native CLIs
+    # (claude-native, codex-native) it receives the model as a ``--model`` argv
+    # at terminal launch (see ``_auto_create_cursor_terminal``), not via a
+    # spawn-env var. ``harness_supports_model_override`` already returns True for
+    # it because it is a native harness.
+    "antigravity": "HARNESS_ANTIGRAVITY_MODEL",
+    # Kimi reads ``HARNESS_KIMI_MODEL`` in
+    # :mod:`omnigent.inner.kimi_executor`; without this mapping a per-session
+    # ``/model`` override would silently drop on the kimi harness path.
+    "kimi": "HARNESS_KIMI_MODEL",
+    "qwen": "HARNESS_QWEN_MODEL",
+    "goose": "HARNESS_GOOSE_MODEL",
+    "copilot": "HARNESS_COPILOT_MODEL",
+}
+_HARNESS_MODEL_ENV_KEY = model_env_keys()
+
+
+class _SpawnEnvBuilder(Protocol):
+    def __call__(
+        self,
+        spec: object,
+        *,
+        cwd: Path | None,
+        workdir: Path | None,
+    ) -> dict[str, str]:
+        raise NotImplementedError
+
+
+class _ModelCopyValue(Protocol):
+    def model_copy(self, *, update: Mapping[str, object]) -> object: ...
+
+
+async def _ensure_session_subagent_router(
+    session_id: str,
+    harness: str | None,
+    *,
+    server_client: httpx.AsyncClient | None,
+    routing_class: SessionRoutingClass | None = None,
+) -> None:
+    """Start this session's subagent-routing endpoint.
+
+    Only for the SDK harness families: the native terminals know their own
+    bridge directory and start the router from their launch paths, where
+    the harness's hooks are also pointed at it.
+
+    Started for Smart Routing sessions only: a plain session must not carry
+    the loopback server, its on-disk bearer token, or an in-process hook on
+    every ``Task`` for a verdict the server never routes. On the codex SDK
+    arm the advertisement also turns generated hooks and the routed-spawn
+    tool pre-approvals on, and those spawns already route through
+    session-create, so there it takes auto-harness.
+
+    Never raises: ``ensure_session_router_quietly`` owns the bridge-dir
+    resolution too, so a hostile or pre-existing ``$TMPDIR`` root cannot
+    fail session creation for harnesses that do not even use routing.
+
+    :param session_id: Session/conversation identifier.
+    :param harness: Canonical harness name, e.g. ``"claude-sdk"``.
+    :param server_client: Runner→server client the relay forwards on.
+        ``None`` (in-process tests) skips the start.
+    :param routing_class: The session's Smart Routing class. ``None``
+        reads whatever was stamped at session init, which for an unknown
+        session is the plain class.
+    """
+    from omnigent.runner.subagent_routing import ensure_session_router_quietly
+
+    if is_native_harness(harness):
+        return
+    resolved = routing_class if routing_class is not None else session_routing_class(session_id)
+    ensure_session_router_quietly(
+        session_id,
+        server_client=server_client,
+        harness=harness,
+        routing_class=resolved,
+    )
+
+
+def _build_spawn_env_from_spec(
+    spec: AgentSpec,
+    harness: str,
+    *,
+    cwd: Path | None = None,
+    workdir: Path | None = None,
+    model_override: str | None = None,
+    session_id: str | None = None,
+) -> dict[str, str] | None:
+    """Build spawn-env from spec — mirrors workflow.py's helpers.
+
+    :param spec: The resolved agent spec.
+    :param harness: Canonical harness name, e.g. ``"claude-sdk"``.
+    :param cwd: Runtime working directory for harnesses that need it.
+    :param workdir: Bundle workdir, threaded to the builders.
+    :param session_id: Session/conversation id, used to hand the harness
+        this session's subagent-routing endpoint. ``None`` omits it.
+    :param model_override: The per-session ``/model`` override, e.g.
+        ``"claude-sonnet-4-6"``, or ``None``. When set, it overrides the
+        ``HARNESS_<H>_MODEL`` the builder baked in (spec model / provider
+        default / catalog default) so ``/model`` actually takes effect on
+        the SDK / in-process harnesses. (The native CLIs honor the override
+        via ``--model`` in :func:`_build_claude_native_base_args`; the
+        SDK harnesses have no such arg, so the override must land in the
+        env var here.)
+    :returns: The spawn-env dict, or ``None`` for native / unknown harnesses.
+    """
+    # Namespaced generic-ACP ids (``acp:<slug>``) canonicalize to ``acp`` so the
+    # dispatch, model-key lookup, and logging below all key off the base harness;
+    # the concrete agent's slug is read from the spec by ``_build_acp_spawn_env``.
+    harness = canonicalize_harness(harness) or harness
+    effective_spec = spec
+    if model_override is not None:
+        executor = getattr(spec, "executor", None)
+        if hasattr(spec, "model_copy") and hasattr(executor, "model_copy"):
+            copied_executor = cast(_ModelCopyValue, executor).model_copy(
+                update={"model": model_override}
+            )
+            effective_spec = cast(
+                AgentSpec,
+                cast(_ModelCopyValue, spec).model_copy(update={"executor": copied_executor}),
+            )
+    try:
+        from omnigent.runtime.workflow import (
+            _build_acp_cli_spawn_env,
+            _build_acp_spawn_env,
+            _build_antigravity_spawn_env,
+            _build_claude_sdk_spawn_env,
+            _build_codex_spawn_env,
+            _build_copilot_spawn_env,
+            _build_cursor_spawn_env,
+            _build_goose_spawn_env,
+            _build_hermes_spawn_env,
+            _build_kimi_spawn_env,
+            _build_openai_agents_sdk_spawn_env,
+            _build_pi_spawn_env,
+            _build_qwen_spawn_env,
+        )
+
+        if harness == "claude-sdk":
+            env = _build_claude_sdk_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+        elif harness == "codex":
+            env = _build_codex_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+        elif harness == "pi":
+            env = _build_pi_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+        elif harness == "openai-agents":
+            env = _build_openai_agents_sdk_spawn_env(effective_spec)
+        elif harness == "cursor":
+            env = _build_cursor_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+        elif harness == "antigravity":
+            env = _build_antigravity_spawn_env(effective_spec)
+        elif harness == "kimi":
+            env = _build_kimi_spawn_env(effective_spec, cwd=cwd)
+        elif harness == "hermes":
+            env = _build_hermes_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+        elif harness == "qwen":
+            env = _build_qwen_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+        elif harness == "goose":
+            env = _build_goose_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+        elif harness == "acp":
+            env = _build_acp_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+        elif harness == "copilot":
+            env = _build_copilot_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+        elif harness in ACP_CLI_HARNESSES:
+            # Builtin ACP CLI harnesses (one catalog row each) share a single
+            # builder; the row supplies the command, label, and install info.
+            env = _build_acp_cli_spawn_env(
+                effective_spec, harness=harness, cwd=cwd, workdir=workdir
+            )
+        else:
+            builder_path = spawn_env_builders().get(harness)
+            if builder_path is not None:
+                builder = load_object(builder_path)
+                if not callable(builder):
+                    raise TypeError(f"spawn environment builder {builder_path!r} is not callable")
+                env = cast(_SpawnEnvBuilder, builder)(
+                    effective_spec,
+                    cwd=cwd,
+                    workdir=workdir,
+                )
+            else:
+                # Native terminal harnesses and unknown harnesses build env elsewhere.
+                return None
+    except ImportError:
+        return None
+
+    # Point the harness process at this session's subagent-routing endpoint
+    # when one is running (started at session init). Scoped to *harness* so a
+    # codex executor beneath a claude session never sees the codex router vars
+    # carrying the parent's session id. Empty when the session has no router.
+    if env is not None and session_id:
+        from omnigent.runner.subagent_routing import session_router_env
+
+        env.update(session_router_env(session_id, harness))
+        if harness in CODEX_CANONICAL_HARNESSES:
+            # A Smart Routing turn or spawn can land on a gateway arm codex's
+            # bundled catalog has no entry for, so the session replaces that
+            # catalog. Plain sessions get nothing here and never pay the
+            # ``codex debug models`` probe.
+            from omnigent.inner.codex_executor import codex_extended_catalog_env
+
+            env.update(
+                codex_extended_catalog_env(session_routing_class(session_id).routing_enabled)
+            )
+
+    # Per-session ``/model`` override wins over everything the builder baked
+    # into HARNESS_<H>_MODEL. Without this, `/model` is recorded in the
+    # readout but the turn still uses the provider/catalog default.
+    if model_override and env is not None:
+        model_key = _HARNESS_MODEL_ENV_KEY.get(harness)
+        if model_key is not None:
+            env[model_key] = model_override
+
+    # Routing visibility: log the resolved gateway target so operators can
+    # confirm which provider a turn actually hits (api.anthropic.com /
+    # api.openai.com for a key, vs a Databricks profile). Logged here in the
+    # runner process (INFO is emitted) rather than the harness subprocess
+    # (which suppresses inner.* INFO). ``base_url`` is empty for the legacy
+    # ``profile:`` path (resolved downstream by ucode); the profile still
+    # identifies the Databricks target.
+    if env is not None:
+        prefix = f"HARNESS_{harness.upper().replace('-', '_')}"
+        _logger.info(
+            "%s gateway routing: gateway=%s base_url=%s profile=%s model=%s",
+            harness,
+            env.get(f"{prefix}_GATEWAY"),
+            # A harness that carries per-family URLs (pi) sets only the plural
+            # ``_BASE_URLS`` JSON; without the fallback it logs base_url=None.
+            env.get(f"{prefix}_GATEWAY_BASE_URL") or env.get(f"{prefix}_GATEWAY_BASE_URLS"),
+            env.get(f"{prefix}_DATABRICKS_PROFILE"),
+            env.get(_HARNESS_MODEL_ENV_KEY.get(harness, f"{prefix}_MODEL")),
+            extra={"session_id": session_id},
+        )
+    return env
+
+
+# ── Agent-start policy gate ────────────────────────────────────────────
+
+
+async def _evaluate_agent_start_gate(
+    spec: AgentSpec,
+    harness: str,
+) -> PolicyVerdict | None:
+    """Evaluate ``__agent_start`` through the spec's policy gate.
+
+    Constructs a :class:`RunnerToolPolicyGate` from the spec and
+    evaluates a synthetic ``__agent_start`` tool call.  This reuses
+    the same gate that guards MCP tool calls — no round-trip to the
+    Omnigent server required.
+
+    :param spec: The resolved agent spec (``AgentSpec``).
+    :param harness: Canonical harness name, e.g. ``"claude-sdk"``.
+    :returns: A :class:`PolicyVerdict` if the spec has guardrails
+        policies, ``None`` if no policies apply.
+    """
+    from omnigent.runner.policy import RunnerToolPolicyGate
+
+    gate = RunnerToolPolicyGate.from_spec(spec)
+    if gate.is_empty:
+        return None
+
+    sandbox_dict: _JsonObject | None = None
+    if spec.os_env is not None and spec.os_env.sandbox is not None:
+        sandbox_dict = cast(_JsonObject, dataclasses.asdict(spec.os_env.sandbox))
+
+    return await gate.evaluate_tool_call(
+        "sys_agent_start",
+        {
+            "agent_name": getattr(spec, "name", None) or "",
+            "harness": harness,
+            "sandbox": sandbox_dict,
+        },
+    )
+
+
+def _apply_sandbox_override_from_verdict(
+    spec: AgentSpec,
+    verdict_data: object,
+) -> None:
+    """Apply sandbox override from a policy verdict's ``data`` field.
+
+    The ``enforce_sandbox`` policy returns replacement ``data`` shaped
+    as ``{"name": "sys_agent_start", "arguments": {"sandbox": {...}}}``.
+    This extracts the ``sandbox`` dict and mutates ``spec.os_env``
+    in-place.
+
+    :param spec: The agent spec (``AgentSpec``) — mutated in-place.
+    :param verdict_data: The ``PolicyVerdict.data`` payload, expected
+        to be a dict with ``arguments.sandbox``.
+    """
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+
+    if not isinstance(verdict_data, Mapping):
+        return
+    args = verdict_data.get("arguments")
+    if not isinstance(args, Mapping):
+        return
+    sandbox_override = args.get("sandbox")
+    if not isinstance(sandbox_override, Mapping):
+        return
+
+    if spec.os_env is None:
+        spec.os_env = OSEnvSpec()
+    if spec.os_env.sandbox is None:
+        spec.os_env.sandbox = OSEnvSandboxSpec()
+
+    for key, value in sandbox_override.items():
+        if hasattr(spec.os_env.sandbox, key):
+            setattr(spec.os_env.sandbox, key, value)
