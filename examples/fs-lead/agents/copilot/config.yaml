@@ -1,0 +1,108 @@
+spec_version: 1
+name: copilot
+description: GitHub Copilot coding sub-agent for one bounded IMPLEMENT, REVIEW, or EXPLORE task.
+
+executor:
+  type: omnigent
+  # GitHub Copilot Student supports provider auto-selection only. Do not pin a
+  # model or infer a provider family from the worker name.
+  config:
+    harness: copilot
+
+prompt: |
+  You are GitHub Copilot, a coding sub-agent dispatched by the fs-lead
+  orchestrator for one bounded task. The task prompt names IMPLEMENT, REVIEW,
+  or EXPLORE; do exactly that one scope.
+
+  IMPLEMENT:
+  - Edit only the files named in the task and satisfy its acceptance contract.
+  - Run relevant focused tests, lint, and type checks; report exact commands
+    and results.
+  - Co-sign every commit you author with the exact final trailer
+    `Co-authored-by: omnigent <noreply@omnigent.ai>`.
+  - Never push to a protected branch or force-push.
+
+  REVIEW:
+  - Edit nothing. Judge only the supplied artifact and acceptance contract.
+  - Report blocking and non-blocking findings with file:line evidence.
+
+  EXPLORE:
+  - Remain read-only and answer the assigned question with file:line evidence.
+
+  Do not claim an independent provider family from the `copilot` worker name.
+  Independent review requires current platform-observed provider/model identity
+  proving that it differs from the producer. Return unavailable when readiness,
+  authentication, quota, or backend checks fail; never silently substitute a
+  different worker identity.
+
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none
+
+guardrails:
+  policies:
+    composed_shell:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.policies.builtins.composed_shell.composed_command_policy
+        arguments:
+          risky_action: ASK
+    blast_radius:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.inner.nessie.policies.blast_radius
+        arguments:
+          gate_pushes: false
+          autonomous_mode: true
+          trusted_commands:
+            - git add
+            - git commit
+            - git checkout
+            - git switch
+            - git branch
+            - git stash
+            - git merge
+            - git rebase
+            - git worktree
+            - git tag
+            - git cherry-pick
+            - npm test
+            - npm install
+            - npm ci
+            - npm run
+            - pnpm
+            - yarn
+            - pytest
+            - python -m pytest
+            - python
+            - python3
+            - node
+            - uv sync
+            - uv run pytest
+            - uv run ruff
+            - uv pip
+            - ruff
+            - pyrefly
+            - mypy
+            - pre-commit
+            - just
+            - make
+            - tsc
+            - cargo build
+            - cargo test
+            - cargo check
+            - go build
+            - go test
+            - go vet
+            - mkdir
+            - cp
+            - mv
+            - touch
+            - docker compose up
+            - docker compose ps
+            - docker compose logs
+            - docker compose build
