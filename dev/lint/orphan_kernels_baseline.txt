@@ -1,0 +1,98 @@
+# Modules no running code reaches, frozen on
+# fix/windows-personal-release@7b5f783f (FS-KERNEL-REACH-01) and re-frozen on
+# the 2026-09-02 all-work integration (FS-ALL-WORK-INTEGRATE-20260902).
+#
+# This list is a ratchet, not a permission slip: lint_no_orphan_kernels.py
+# fails on an orphan that is not listed AND on a listed module that stopped
+# being one. Wiring a kernel to a path that runs means deleting its line.
+#
+# A module is an orphan when nothing that runs imports it and nothing that
+# runs spawns it. A `__main__` guard is not enough on its own: a kernel and
+# the CLI wrapping it can sit on the same island and vouch for each other.
+
+# ── Governance kernels: wired 2026-09-01 (FS-KERNEL-REACH-03) ─────
+#
+# The five that used to sit here -- checker, task_fingerprint,
+# team_blueprint, startup_protocol, startup_chain -- are on the execution
+# path now: policies/builtins/startup_governance.py judges every council
+# stage artifact as it is written, through the governance kernel gate.
+# The block is kept empty on purpose, as the record of what this ratchet
+# is for.
+
+# ── Operator-invoked ─────────────────────────────────────────────────
+#
+# Started by a person on another machine, by design; no in-product caller
+# is expected.
+omnigent.server.dictation_worker
+#
+# Artifact retention (2026-09-15). Removing a project's worktrees and
+# branches is destructive, so it stays a decision a person makes: a
+# background sweep that deletes checkouts is the failure mode, not the
+# goal. The kernel is pure and fully tested, the git adapter and the
+# `--apply` path are exercised with an injected runner, and the CLI prints
+# the plan and changes nothing unless a person passes `--apply`.
+omnigent.orchestration.workspace_retention
+
+# ── Everything else, frozen as found ─────────────────────────────────
+omnigent._e2e_policy_callables
+omnigent.antigravity_native_audit
+omnigent.client_tools.async_demo
+omnigent.client_tools.coding
+omnigent.cloud_execution.fake
+omnigent.environments
+omnigent.onboarding.agent.tools.python.list_builtin_tools
+omnigent.onboarding.agent.tools.python.validate_agent
+omnigent.runner.transports.tcp
+omnigent.runner.transports.uds
+omnigent.runtime.failure_classification
+omnigent.runtime.policies.enforcement
+omnigent.runtime.tool_retry
+omnigent.sandbox.bwrap
+omnigent.sandbox.seatbelt
+omnigent.server._runner_transport
+omnigent.server.paas_env
+omnigent.stores.artifact_store.s3
+omnigent.testing
+omnigent.testing.guardrails
+omnigent.testing.process_reaper
+
+# ── Merged verticals whose only callers are `python -m` CLIs or tests ─
+#
+# Re-frozen 2026-09-02 when the stricter ratchet (a `__main__` guard is not a
+# root by itself, FS-KERNEL-REACH-02) met the tree that had merged them in the
+# meantime: the failure ledger (FS-FAILURE-LEDGER), tool-result provenance
+# (FS-BENCH-CU-01), the planner/replay/dossier/intent kernels of the planner
+# vertical (854170bb) and the upstream per-user credential store. Each has a
+# CLI and a green test suite; none is reached from a server route, runner
+# dispatch or registry entry that runs in the product. Listed, not wired:
+# wiring each is its own lane, and deleting a line here is how it is claimed.
+omnigent.connections
+omnigent.entities.connection
+omnigent.failure_ledger
+omnigent.failure_ledger.__main__
+omnigent.failure_ledger.evaluation
+omnigent.failure_ledger.ledger
+omnigent.failure_ledger.mining
+omnigent.failure_ledger.normalization
+omnigent.failure_ledger.patterns
+omnigent.failure_ledger.sources
+omnigent.provenance.__main__
+omnigent.provenance.replay
+omnigent.task_metrics.__main__
+omnigent.provenance.sources
+omnigent.provenance.verify
+omnigent.runtime.decision_dossier
+omnigent.runtime.intent_registry
+omnigent.runtime.replay_safety
+omnigent.runtime.turn_resume
+omnigent.stores.credential_store
+omnigent.stores.credential_store.secret_cipher
+omnigent.stores.credential_store.sqlalchemy_store
+omnigent.stores.credential_store.vault_cipher
+
+# ── GitHub-radar integration waves (claude/radar-integrations-round5) ──
+#
+# Runtime consumers added in FS-COMPONENT-ACTIVATION-20260908 remove the
+# diagnostics, skill/memory audit, MCP, cooldown and evidence modules here.
+# The radar CLI remains explicitly operator-requested, never a background task.
+omnigent.research.radar
